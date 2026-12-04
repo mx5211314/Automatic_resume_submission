@@ -1,0 +1,16 @@
+# 安装产物与本机测试输出
+*.zip
+*.crx
+extension/test-results/
+playwright-report/
+test-results/
+node_modules/
+
+# 本机配置与凭据
+.env
+.env.*
+!.env.example
+*.log
+.DS_Store
+Thumbs.db
+desktop.ini
