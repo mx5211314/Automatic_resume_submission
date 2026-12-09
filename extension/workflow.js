@@ -29,11 +29,11 @@
     if (criteria.excludeOutsource && /外包|劳务派遣|培训贷|付费培训/.test((job.company || '') + '\n' + content)) failed.push('包含外包或培训关键词');
     var filters = criteria.filters || {};
     ['experience', 'education', 'jobType'].forEach(function (key) {
-      var selected = filters[key]; if (!selected || /不限/.test(selected)) return;
+      var selections = list(filters[key]); if (!selections.length || selections.some(function (value) { return /不限/.test(value); })) return;
       var actual = requirements(job)[key];
       if (!actual) { unknown.push(({ experience: '工作年限', education: '学历', jobType: '工作性质' })[key] + '要求未读到'); return; }
       if (/不限/.test(actual)) { passed.push('岗位' + key + '不限'); return; }
-      var matches = key === 'experience' ? experienceMatches(actual, selected) : key === 'education' ? educationRank(actual) === educationRank(selected) : actual === selected;
+      var matches = selections.some(function (selected) { return key === 'experience' ? experienceMatches(actual, selected) : key === 'education' ? educationRank(actual) > 0 && educationRank(actual) === educationRank(selected) : actual === selected; });
       if (matches) passed.push(({ experience: '工作年限', education: '学历', jobType: '工作性质' })[key] + '符合'); else failed.push(({ experience: '工作年限', education: '学历', jobType: '工作性质' })[key] + '不符合');
     });
     if (filters.salary && !/不限/.test(filters.salary)) {

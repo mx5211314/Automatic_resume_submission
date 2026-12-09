@@ -32,26 +32,36 @@
     return { ok: Object.keys(fields).length > 0, platform: platform, fields: fields, sourceUrl: location.href, observedAt: Date.now(), error: Object.keys(fields).length ? '' : '未识别到可见筛选项。请展开平台上的经验、学历等筛选栏再读取；也可以直接在平台选条件。' };
   }
   function selected(node, group) {
-    return group.select ? group.select.value === node.value : node.getAttribute('aria-selected') === 'true' || node.getAttribute('aria-checked') === 'true' || /(^|[\s_-])(selected|active|checked|current)([\s_-]|$)/i.test(node.className || '');
+    return group.select ? node.selected : node.getAttribute('aria-selected') === 'true' || node.getAttribute('aria-checked') === 'true' || /(^|[\s_-])(selected|active|checked|current)([\s_-]|$)/i.test(node.className || '');
   }
   async function applyFilters(filters) {
     if (blocked()) return { ok: false, error: '请先完成平台登录', applied: [], pending: Object.keys(filters) };
-    var applied = [], pending = [];
+    var applied = [], pending = [], broadened = [];
     for (var key of Object.keys(filters)) {
-      if (!filters[key]) continue;
-      var group = nativeGroups(true)[key]; var node = group && group.nodes.find(function (item) { return filterEquivalent(key, text(item), filters[key]); });
+      var choices = JobWorkflow.list(filters[key]); if (!choices.length) continue;
+      var group = nativeGroups(true)[key];
+      if (choices.length > 1 && group && group.select && group.select.multiple) {
+        if (!choices.every(function (choice) { return group.nodes.some(function (item) { return filterEquivalent(key, text(item), choice); }); })) { pending.push(key); continue; }
+        Array.from(group.select.options).forEach(function (item) { item.selected = choices.some(function (choice) { return filterEquivalent(key, text(item), choice); }); });
+        group.select.dispatchEvent(new Event('change', { bubbles: true })); await new Promise(function (resolve) { setTimeout(resolve, 250); });
+        var multiAfter = nativeGroups(true)[key];
+        if (multiAfter && choices.every(function (choice) { return multiAfter.nodes.some(function (item) { return filterEquivalent(key, text(item), choice) && selected(item, multiAfter); }); })) applied.push(key); else pending.push(key);
+        continue;
+      }
+      var target = choices.length > 1 ? '不限' : choices[0];
+      var node = group && group.nodes.find(function (item) { return filterEquivalent(key, text(item), target); });
       if (!node) { pending.push(key); continue; }
       if (!selected(node, group)) {
         if (!group.select && !visible(node)) { var trigger = group.root.querySelector('button,[role=combobox],.filter-label,.filter-name,.filter-text'); if (trigger && visible(trigger)) trigger.click(); }
         if (!group.select && !visible(node)) { pending.push(key); continue; }
-        if (group.select) { group.select.value = node.value; group.select.dispatchEvent(new Event('change', { bubbles: true })); }
+        if (group.select) { Array.from(group.select.options).forEach(function (option) { option.selected = option === node; }); group.select.dispatchEvent(new Event('change', { bubbles: true })); }
         else node.click();
         await new Promise(function (resolve) { setTimeout(resolve, 250); });
       }
-      var after = nativeGroups(true)[key]; var current = after && after.nodes.find(function (item) { return filterEquivalent(key, text(item), filters[key]); });
-      if (current && selected(current, after)) applied.push(key); else pending.push(key);
+      var after = nativeGroups(true)[key]; var current = after && after.nodes.find(function (item) { return filterEquivalent(key, text(item), target); });
+      if (current && selected(current, after)) { applied.push(key); if (choices.length > 1) broadened.push(key); } else pending.push(key);
     }
-    return { ok: pending.length === 0, applied: applied, pending: pending, error: pending.length ? '部分条件未确认生效，请在招聘页面核对' : '' };
+    return { ok: pending.length === 0, applied: applied, pending: pending, broadened: broadened, error: pending.length ? '部分条件未确认生效，请在招聘页面核对' : '' };
   }
   function filterEquivalent(key, a, b) { function clean(value) { return String(value || '').replace(/[\s/／]/g, '').replace(/应届毕业生/g, '应届').replace(/工作经验|经验要求|工作年限/g, '').replace(/不限经验|工作不限|不限学历/g, '不限'); } if (clean(a) === clean(b)) return true; return /不限/.test(a) && /不限/.test(b) || key === 'education' && /大专|专科/.test(a) && /大专|专科/.test(b); }
   function conversationLink() { var candidates = controls(/^(立即沟通|继续沟通|立即聊天|继续聊天)$/); if (candidates.length !== 1) return null; var node = candidates[0], href = node.getAttribute('href'); if (!href || href === '#' || /^javascript:/i.test(href)) return { node: node }; try { var url = new URL(href, location.href); if (url.protocol === 'https:' && RecruitmentPlatforms.fromHost(url.hostname) === 'boss' && /^\/web\/geek\/chat(?:\/|$)/.test(url.pathname)) return { node: node, url: url.href }; } catch (_) {} return null; }

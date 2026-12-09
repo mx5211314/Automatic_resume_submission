@@ -27,3 +27,66 @@ test('平台识别拒绝伪造域名；岗位去重保留实际岗位参数', ()
   assert.equal(platforms.fromHost('www.zhipin.com.evil.example'), '');
   assert.equal(platforms.normalizeJobUrl('https://www.zhipin.com/web/geek/job?jid=123&ka=x'), 'https://www.zhipin.com/web/geek/job?jid=123');
 });
+
+test('星驰根网址、旧路径和模型别名统一为 Responses，其他 Chat 接口保留', () => {
+  for (const endpoint of ['https://api.xingchiapi.com/', 'https://api.xingchiapi.com/v1', 'https://api.xingchiapi.com/v1/chat/completions']) {
+    const config = engine.modelConfig({ endpoint, model: 'xingchi-gpt-6.1-sol' });
+    assert.equal(config.endpoint, 'https://api.xingchiapi.com/v1/responses');
+    assert.equal(config.model, 'gpt-6.1-sol'); assert.equal(config.stream, true);
+  }
+  assert.equal(engine.modelConfig({ endpoint: 'https://other.test/v1/chat/completions', model: 'other' }).protocol, 'chat');
+  assert.equal(engine.modelConfig({ endpoint: 'https://api.xingchiapi.com.evil.test/v1/chat/completions', model: 'other' }).xingchi, false);
+  assert.throws(() => engine.modelConfig({ endpoint: 'https://user:secret@other.test', model: 'other' }), /HTTPS/);
+});
+
+function sseResponse(events, { chunks, close = true } = {}) {
+  const encoder = new TextEncoder();
+  const data = encoder.encode(events.map(value => 'event: ' + value.type + '\r\ndata: ' + JSON.stringify(value) + '\r\n\r\n').join(''));
+  return new Response(new ReadableStream({ start(controller) {
+    const step = chunks || data.length;
+    for (let offset = 0; offset < data.length; offset += step) controller.enqueue(data.slice(offset, offset + step));
+    if (close) controller.close();
+  } }), { headers: { 'Content-Type': 'text/event-stream' } });
+}
+
+test('Responses 构造 input_text，解析跨块中文 SSE，完整结果不与 delta 重复', async t => {
+  let captured;
+  t.mock.method(globalThis, 'fetch', async (url, options) => {
+    captured = { url, ...options };
+    return sseResponse([
+      { type: 'response.output_text.delta', delta: '你好' },
+      { type: 'response.output_text.delta', delta: '，世界' },
+      { type: 'response.completed', response: { status: 'completed', output: [{ type: 'message', content: [{ type: 'output_text', text: '你好，世界' }] }] } }
+    ], { chunks: 1 });
+  });
+  const text = await engine.callModel({ endpoint: 'https://api.xingchiapi.com', model: 'gpt6.1-sol' }, 'fixture-key', [{ role: 'system', content: '规则' }, { role: 'user', content: '测试' }]);
+  assert.equal(text, '你好，世界'); assert.equal(captured.url, 'https://api.xingchiapi.com/v1/responses');
+  const body = JSON.parse(captured.body);
+  assert.equal(body.messages, undefined); assert.equal(body.stream, true); assert.equal(body.store, false);
+  assert.equal(body.model, 'gpt-6.1-sol'); assert.deepEqual(body.input[1], { role: 'user', content: [{ type: 'input_text', text: '测试' }] });
+  assert.equal(captured.headers.Authorization, 'Bearer fixture-key'); assert.equal(captured.headers['User-Agent'], engine.xingchiUserAgent);
+});
+
+test('SSE 缺少 completed、失败、拒绝和不完整结果均不能成为定制稿', async t => {
+  const cases = [
+    [{ type: 'response.output_text.delta', delta: '半截结果' }],
+    [{ type: 'response.failed', response: { error: { message: '上游失败' } } }],
+    [{ type: 'response.incomplete', response: { incomplete_details: { reason: 'max_output_tokens' } } }],
+    [{ type: 'response.refusal.delta', delta: '拒绝' }]
+  ];
+  let events;
+  t.mock.method(globalThis, 'fetch', async () => sseResponse(events));
+  for (events of cases) await assert.rejects(engine.callModel({ endpoint: 'https://fixture.test/v1/responses', model: 'fixture' }, '', []), /提前中断|失败|拒绝/);
+});
+
+test('Responses 非流式 output 和原 Chat choices 都能解析，错误不回显密钥', async t => {
+  let body, fixture = { status: 'completed', output: [{ type: 'reasoning', summary: [] }, { type: 'message', content: [{ type: 'output_text', text: '有效回复' }] }] };
+  t.mock.method(globalThis, 'fetch', async (_, request) => { body = JSON.parse(request.body); return Response.json(fixture); });
+  assert.equal(await engine.callModel({ endpoint: 'https://fixture.test/v1/responses', model: 'fixture', stream: false }, '', []), '有效回复');
+  assert.equal(body.stream, false);
+  fixture = { choices: [{ message: { content: '原接口回复' } }] };
+  assert.equal(await engine.callModel({ endpoint: 'https://fixture.test/v1/chat/completions', model: 'fixture' }, '', [{ role: 'user', content: '测试' }]), '原接口回复');
+  assert.deepEqual(body.messages, [{ role: 'user', content: '测试' }]);
+  t.mock.method(globalThis, 'fetch', async () => Response.json({ error: { message: 'invalid sk-fixture-secret' } }, { status: 401 }));
+  await assert.rejects(engine.callModel({ endpoint: 'https://fixture.test/v1/responses', model: 'fixture' }, 'sk-fixture-secret', []), error => /HTTP 401/.test(error.message) && !error.message.includes('sk-fixture-secret'));
+});

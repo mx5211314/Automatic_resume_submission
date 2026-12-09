@@ -24,29 +24,32 @@
   var filterBox = document.createElement('div'); filterBox.className = 'platform-filters';
   filterBox.innerHTML = '<div id="nativeFilters" class="grid"></div><p id="filterHint" class="hint">先打开搜索页，展开筛选栏，再读取该平台实际选项。</p><div class="workspace-actions"><button id="readNativeFilters" class="secondary" type="button">读取平台筛选项</button><button id="applyNativeFilters" class="secondary" type="button">应用到当前搜索页</button></div>';
   platformSelect.after(filterBox);
-  var cityPicker = document.createElement('select'); cityPicker.id = 'cityPicker'; cityPicker.setAttribute('aria-label', '选择意向城市');
-  cityPicker.add(new Option('选择城市', '')); cityPicker.add(new Option('全国 / 不限城市', '__all__'));
-  ['北京', '上海', '广州', '深圳', '杭州', '成都', '南京', '武汉', '苏州', '西安', '重庆', '天津', '长沙', '郑州', '合肥', '厦门', '青岛', '济南', '宁波', '无锡', '福州', '沈阳', '长春', '哈尔滨', '昆明', '贵阳', '南宁', '石家庄', '南昌', '珠海', '东莞', '佛山', '中山', '惠州', '海口', '兰州', '乌鲁木齐', '温州', '嘉兴', '常州', '烟台', '绍兴', '金华', '徐州', '扬州', '南通', '泉州', '廊坊'].forEach(function (city) { cityPicker.add(new Option(city, city)); });
-  $('#cities').before(cityPicker); $('#cities').placeholder = '其他城市或多个城市（可选）';
-  cityPicker.addEventListener('change', function () { $('#cities').value = this.value === '__all__' ? '' : this.value; savePlatform().catch(report); });
-  function filters() { var output = {}; document.querySelectorAll('#nativeFilters select').forEach(function (select) { if (select.value) output[select.dataset.key] = select.value; }); return output; }
+  var filterPickers = {};
+  var cityPicker = MultiSelect.create({ id: 'cityPicker', label: '意向城市', searchable: true, max: 5, emptyText: '全国 / 不限城市', choices: ['北京', '上海', '广州', '深圳', '杭州', '成都', '南京', '武汉', '苏州', '西安', '重庆', '天津', '长沙', '郑州', '合肥', '厦门', '青岛', '济南', '宁波', '无锡', '福州', '沈阳', '长春', '哈尔滨', '昆明', '贵阳', '南宁', '石家庄', '南昌', '珠海', '东莞', '佛山', '中山', '惠州', '海口', '兰州', '乌鲁木齐', '温州', '嘉兴', '常州', '烟台', '绍兴', '金华', '徐州', '扬州', '南通', '泉州', '廊坊'], onChange: function (values) { $('#cities').value = values.join('，'); savePlatform().catch(report); } });
+  var cityLabel = document.querySelector('label[for=cities]'); cityLabel.htmlFor = 'cityPicker'; cityLabel.textContent = '意向城市（可多选）';
+  $('#cities').before(cityPicker.element); $('#cities').placeholder = '也可输入其他城市，逗号分隔，最多 5 个'; $('#cities').setAttribute('aria-label', '补充或编辑意向城市');
+  function filters() { var output = {}; Object.keys(filterPickers).forEach(function (key) { var values = filterPickers[key].values(); if (values.length) output[key] = values; }); document.querySelectorAll('#nativeFilters select').forEach(function (select) { if (select.value) output[select.dataset.key] = select.value; }); return output; }
   function savePlatform() { platformStates[platformSelect.value] = { keyword: $('#titles').value, city: $('#cities').value, filters: filters() }; return store('local', { platformSearchSettings: platformStates, platformFilterSchemas: schemas, selectedPlatform: platformSelect.value }); }
   function renderFilters() {
-    cityPicker.value = Array.from(cityPicker.options).some(function (option) { return option.value === $('#cities').value; }) ? $('#cities').value : '';
-    var root = $('#nativeFilters'); root.textContent = '';
+    cityPicker.setValues($('#cities').value);
+    var root = $('#nativeFilters'); root.textContent = ''; filterPickers = {};
     var schema = schemas[platformSelect.value]; var values = (platformStates[platformSelect.value] || {}).filters || {};
     Object.keys(commonFilters).forEach(function (key) {
       if (!filterNames[key]) return;
-      var wrap = document.createElement('div'), label = document.createElement('label'), select = document.createElement('select');
-      label.textContent = filterNames[key]; label.htmlFor = 'filter-' + key; select.id = label.htmlFor; select.dataset.key = key;
-      select.add(new Option('不限', ''));
+      var wrap = document.createElement('div'), label = document.createElement('label');
+      label.textContent = filterNames[key] + (['experience', 'education'].includes(key) ? '（可多选）' : ''); label.htmlFor = 'filter-' + key;
       var choices = schema && schema.fields && schema.fields[key] || commonFilters[key];
+      if (['experience', 'education'].includes(key)) {
+        var picker = MultiSelect.create({ id: label.htmlFor, label: filterNames[key], choices: choices, values: values[key], onChange: function () { savePlatform().catch(report); } });
+        filterPickers[key] = picker; wrap.append(label, picker.element); root.appendChild(wrap); return;
+      }
+      var select = document.createElement('select'); select.id = label.htmlFor; select.dataset.key = key; select.add(new Option('不限', ''));
       choices.forEach(function (value) { select.add(new Option(value, value)); });
       if (values[key] && !choices.includes(values[key])) select.add(new Option(values[key], values[key]));
       select.value = values[key] || '';
       select.addEventListener('change', function () { savePlatform().catch(report); }); wrap.append(label, select); root.appendChild(wrap);
     });
-    $('#filterHint').textContent = '直接选择条件即可。启动后自动应用平台筛选，并读取岗位详情再次核对；无需复制 JD。';
+    $('#filterHint').textContent = '学历、经验与城市可多选，同一项满足任一个即可。平台仅支持单选时放宽搜索，再读取详情逐项核对。';
   }
   function switchPlatform(id) {
     savePlatform().catch(report); platformSelect.value = id;
@@ -55,14 +58,14 @@
     renderFilters(); store('local', { selectedPlatform: id }).catch(report);
   }
   platformSelect.addEventListener('change', function () { var id = platformSelect.value; var state = platformStates[id] || {}; $('#titles').value = state.keyword || ''; $('#cities').value = state.city || ''; renderFilters(); tabs.querySelectorAll('button').forEach(function (button) { button.setAttribute('aria-selected', String(button.dataset.platform === id)); }); });
-  ['#titles', '#cities'].forEach(function (selector) { $(selector).addEventListener('change', function () { savePlatform().catch(report); }); });
+  ['#titles', '#cities'].forEach(function (selector) { $(selector).addEventListener('change', function () { if (selector === '#cities') cityPicker.setValues(this.value); savePlatform().catch(report); }); });
   $('#readNativeFilters').addEventListener('click', async function () {
     this.disabled = true; var id = platformSelect.value;
     try { var result = await send({ type: 'GET_PLATFORM_FILTERS', platform: id }); schemas[id] = result; if (platformSelect.value === id) renderFilters(); await savePlatform(); toast('已读取该平台实际筛选项'); } catch (error) { $('#filterHint').textContent = error.message; } finally { this.disabled = false; }
   });
   $('#applyNativeFilters').addEventListener('click', async function () {
     this.disabled = true;
-    try { await send({ type: 'APPLY_PLATFORM_FILTERS', platform: platformSelect.value, filters: filters() }); $('#filterHint').textContent = '所选条件已在招聘页面确认生效。'; } catch (error) { $('#filterHint').textContent = error.message; } finally { this.disabled = false; }
+    try { var result = await send({ type: 'APPLY_PLATFORM_FILTERS', platform: platformSelect.value, filters: filters() }); $('#filterHint').textContent = result.broadened && result.broadened.length ? '多选条件已放宽平台搜索，投递前按所选项读取详情核对。' : '所选条件已在招聘页面确认生效。'; } catch (error) { $('#filterHint').textContent = error.message; } finally { this.disabled = false; }
   });
   window.getPlatformSearchFilters = filters;
   window.getAutopilotSearch = function () { return { platform: platformSelect.value, keyword: $('#titles').value.trim(), city: $('#cities').value.trim(), filters: filters() }; };
@@ -108,12 +111,26 @@
   });
 
   var ai = document.createElement('details'); ai.className = 'setup model-setup';
-  ai.innerHTML = '<summary>岗位改写模型设置</summary><div class="setup-body"><p class="hint">使用你指定的 Chat Completions 兼容接口。远程接口会接收本次原始简历和岗位 JD；本机模型可填 localhost 地址。密钥只保留到浏览器会话结束。</p><label for="modelEndpoint">完整接口地址</label><input id="modelEndpoint" type="url" placeholder="https://你的服务/v1/chat/completions"><label for="modelName">模型名称</label><input id="modelName" placeholder="填写服务实际提供的模型名称"><label for="modelKey">API Key（会话内保存）</label><input id="modelKey" type="password" autocomplete="off"><label class="consent"><input type="checkbox" id="allowModel">我同意执行改写或自动队列时，将当前简历和本岗位 JD 发送到上述接口</label><button type="button" id="saveModel" class="secondary">保存模型设置</button><p class="hint" id="modelStatus">尚未配置；未启用 AI 改写。</p></div>';
+  ai.innerHTML = '<summary>岗位改写模型设置</summary><div class="setup-body"><p class="hint">支持 Responses 流式接口和 Chat Completions 接口，按地址自动识别。星驰已预设 gpt-6.1-sol；只填网址也会自动补全 /v1/responses。执行改写时，所填模型服务会接收当前原始简历和岗位 JD。密钥只保留到浏览器会话结束。</p><button type="button" id="useXingchi" class="secondary">使用星驰 gpt-6.1-sol 预设</button><label for="modelEndpoint">服务网址或完整接口地址</label><input id="modelEndpoint" type="url" placeholder="https://api.xingchiapi.com"><label for="modelName">模型名称</label><input id="modelName" placeholder="gpt-6.1-sol"><label for="modelKey">API Key（会话内保存）</label><input id="modelKey" type="password" autocomplete="off" spellcheck="false"><label class="consent"><input type="checkbox" id="allowModel">我同意执行改写或自动队列时，将当前简历和本岗位 JD 发送到上述接口</label><div class="workspace-actions"><button type="button" id="saveModel" class="secondary">保存模型设置</button><button type="button" id="testModel" class="secondary">测试连接</button></div><p class="hint" id="modelStatus" role="status">连接测试仅发送“只回复 OK”，不发送简历，会消耗少量模型额度。</p></div>';
   $('#setup').after(ai);
+  function modelSettings() { var config = ResumeEngine.modelConfig({ endpoint: $('#modelEndpoint').value.trim(), model: $('#modelName').value.trim() }); return { endpoint: config.endpoint, model: config.model, allow: $('#allowModel').checked }; }
+  window.getResumeModelSettings = modelSettings;
+  $('#useXingchi').addEventListener('click', function () { $('#modelEndpoint').value = 'https://api.xingchiapi.com'; $('#modelName').value = 'gpt-6.1-sol'; $('#modelStatus').textContent = '已填入星驰预设，请填写 Key，再点测试连接。'; });
   $('#saveModel').addEventListener('click', async function () {
-    try { await store('local', { modelSettings: { endpoint: $('#modelEndpoint').value.trim(), model: $('#modelName').value.trim(), allow: $('#allowModel').checked } }); await store('session', { resumeModelKey: $('#modelKey').value }); $('#modelStatus').textContent = '设置已保存，之后选择条件并启动全自动即可。'; } catch (error) { report(error); }
+    try { var settings = modelSettings(); await store('local', { modelSettings: settings }); await store('session', { resumeModelKey: $('#modelKey').value.trim() }); $('#modelEndpoint').value = settings.endpoint; $('#modelName').value = settings.model; $('#modelStatus').textContent = '设置已保存，使用 ' + (ResumeEngine.modelConfig(settings).protocol === 'responses' ? 'Responses' : 'Chat Completions') + ' 接口。'; } catch (error) { $('#modelStatus').textContent = error.message; }
   });
-  $('#allowModel').addEventListener('change', function () { store('local', { modelSettings: { endpoint: $('#modelEndpoint').value.trim(), model: $('#modelName').value.trim(), allow: this.checked } }).catch(report); });
+  $('#allowModel').addEventListener('change', function () { try { store('local', { modelSettings: modelSettings() }).catch(report); } catch (error) { $('#modelStatus').textContent = error.message; } });
+  $('#testModel').addEventListener('click', async function () {
+    this.disabled = true; var timer, controller;
+    try {
+      var settings = modelSettings(), endpoint = new URL(settings.endpoint);
+      var allowed = await new Promise(function (resolve) { chrome.permissions.request({ origins: [endpoint.origin + '/*'] }, resolve); });
+      if (!allowed) throw new Error('未授权访问此模型接口，测试未发送');
+      $('#modelStatus').textContent = '正在测试模型连接，仅发送测试文本…'; controller = new AbortController(); timer = setTimeout(function () { controller.abort(); }, 90000);
+      var text = await ResumeEngine.callModel(settings, $('#modelKey').value.trim(), [{ role: 'user', content: '只回复 OK' }], controller.signal);
+      $('#modelStatus').textContent = '连接成功：' + settings.model + '，已收到完整响应。' + (text.trim() === 'OK' ? '测试回复 OK。' : '');
+    } catch (error) { $('#modelStatus').textContent = error.name === 'AbortError' ? '连接测试超时，请检查网络后重试' : error.message; } finally { clearTimeout(timer); this.disabled = false; }
+  });
   var tools = document.createElement('div'); tools.className = 'tailor-tools';
   tools.innerHTML = '<label for="targetJd">目标公司岗位 JD</label><textarea id="targetJd" placeholder="打开职位详情自动采集，或在这里粘贴完整岗位职责和要求"></textarea><button id="tailorResume" class="primary" type="button">按本岗位 JD 改写简历与问候语</button><button id="cancelTailor" class="text-btn" type="button" hidden>取消本次生成</button><p id="tailorStatus" class="hint">模型未启用前，下方仅为原文整理预览。</p><div id="changeNotes" class="hint"></div>';
   $('#draft').before(tools);
@@ -154,7 +171,7 @@
       var requestResumeId = currentResumeId;
       if (selectedId !== job.id || $('#resume').value !== inputResume || $('#targetJd').value.trim() !== inputJd || token !== generation) throw new DOMException('已取消', 'AbortError');
       var original = inputResume, key = variantKey(job, inputJd), target = Object.assign({}, job, { description: inputJd });
-      var result = ResumeEngine.parseResult(await ResumeEngine.callModel({ endpoint: endpoint.href, model: $('#modelName').value }, $('#modelKey').value, ResumeEngine.tailorMessages(original, target), aborter.signal));
+      var result = ResumeEngine.parseResult(await ResumeEngine.callModel(modelSettings(), $('#modelKey').value.trim(), ResumeEngine.tailorMessages(original, target), aborter.signal));
       if (token !== generation) throw new DOMException('已取消', 'AbortError');
       var previous = variants[key], history = previous ? (previous.history || []).concat(checkpoint(previous)).slice(-10) : [];
       variants[key] = { id: draftId(), resumeId: requestResumeId, originalHash: JobWorkflow.hash(original), jobId: job.id, jobKey: JobWorkflow.jobKey(job), resume: result.resume, greeting: result.greeting, jd: target.description, notes: '改写说明：' + result.changes.join('；') + (result.gaps.length ? '\n待核实 / 岗位缺口：' + result.gaps.join('；') : ''), history: history, source: '模型改写', updatedAt: Date.now() };
@@ -209,7 +226,7 @@
       if (variants[key] && !options.force) return variants[key];
       var messages = ResumeEngine.tailorMessages(original, job);
       if (options.issues && options.issues.length) messages.push({ role: 'user', content: '上次输出包含原始简历没有的事实，请重新生成完整结果。删除这些无依据的表述：' + options.issues.join('；') + '。不要把公司名、岗位要求和目标技能写进个人经历；没有的能力放到 gaps。只重新组织原稿已有事实。' });
-      var result = ResumeEngine.parseResult(await ResumeEngine.callModel({ endpoint: $('#modelEndpoint').value.trim(), model: $('#modelName').value.trim() }, $('#modelKey').value, messages, signal));
+      var result = ResumeEngine.parseResult(await ResumeEngine.callModel(modelSettings(), $('#modelKey').value.trim(), messages, signal));
       if (id !== currentResumeId || original !== $('#resume').value) throw new Error('原始简历已切换，本次任务停止，请重新排队');
       var prior = variants[key];
       var value = { id: draftId(), resumeId: id, originalHash: JobWorkflow.hash(original), jobId: job.id, jobKey: JobWorkflow.jobKey(job), resume: result.resume, greeting: result.greeting, jd: job.description, notes: '改写说明：' + result.changes.join('；') + '\n待核实：' + result.gaps.join('；'), history: prior ? (prior.history || []).concat(checkpoint(prior)).slice(-10) : [], source: '队列改写', updatedAt: Date.now() };
@@ -219,7 +236,7 @@
   JobWorkspace.ready = Promise.all([read('local', { resumeLibrary: [], activeResumeId: '', platformSearchSettings: { boss: {}, zhaopin: {} }, platformFilterSchemas: {}, selectedPlatform: 'boss', modelSettings: {}, tailoredDrafts: {} }), read('session', { resumeModelKey: '' })]).then(function (data) {
     library = data[0].resumeLibrary; currentResumeId = data[0].activeResumeId; platformStates = data[0].platformSearchSettings; schemas = data[0].platformFilterSchemas; variants = data[0].tailoredDrafts;
     Object.keys(variants).forEach(function (key) { var value = variants[key], item = library.find(function (entry) { return key.startsWith(entry.id + ':'); }), parts = key.split(':'); if (!item || !value || !value.jd || parts.length < 4 || value.originalHash && value.originalHash !== JobWorkflow.hash(item.resume) || parts[1] !== hash(item.resume) && parts[1] !== JobWorkflow.hash(item.resume)) return; var job = { id: value.jobId || parts[2] }, migratedKey = JobWorkflow.variantKey(item.id, item.resume, job, value.jd); if (!value.id) value.id = draftId(); value.resumeId = item.id; value.originalHash = JobWorkflow.hash(item.resume); if (!variants[migratedKey]) variants[migratedKey] = value; });
-    $('#modelEndpoint').value = data[0].modelSettings.endpoint || ''; $('#modelName').value = data[0].modelSettings.model || ''; $('#modelKey').value = data[1].resumeModelKey || ''; $('#allowModel').checked = data[0].modelSettings.allow === true;
+    $('#modelEndpoint').value = data[0].modelSettings.endpoint || 'https://api.xingchiapi.com'; $('#modelName').value = data[0].modelSettings.model || 'gpt-6.1-sol'; $('#modelKey').value = data[1].resumeModelKey || ''; $('#allowModel').checked = data[0].modelSettings.allow === true;
     platformSelect.value = RecruitmentPlatforms.all[data[0].selectedPlatform] ? data[0].selectedPlatform : 'boss'; var state = platformStates[platformSelect.value] || {}; if (state.keyword) $('#titles').value = state.keyword; if (state.city) $('#cities').value = state.city;
     tabs.querySelectorAll('button').forEach(function (button) { button.setAttribute('aria-selected', String(button.dataset.platform === platformSelect.value)); }); renderFilters(); renderLibrary(); renderedJobId = ''; if (selectedJob()) renderDraft(selectedJob());
   }).catch(report);

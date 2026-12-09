@@ -58,6 +58,18 @@ test('自动任务并发启动只创建一个执行页，绑定启动时原稿�
   assert.equal(h.messages.filter(m=>m.create).length,1); assert.equal(h.state.autopilotRun.resumeHash,flow.hash('候选人原始简历')); assert.equal(h.state.autopilotRun.search.filters.experience,'1-3年');
   await h.call({ type:'QUEUE_CONTROL',paused:true }); assert.equal(h.state.autopilotRun.status,'paused');
 });
+
+test('经验、学历、城市多选按任一匹配，未选的要求不会混入', () => {
+  const criteria = { cities: '上海，杭州', filters: { experience: ['在校/应届', '1年以内', '1-3年'], education: ['大专', '本科'] } };
+  for (const location of ['上海', '杭州市']) for (const education of ['大专', '本科']) for (const experience of ['在校/应届', '1年以内', '1-3年']) {
+    assert.equal(flow.evaluate({ ...job('a'), location, education, experience }, criteria).eligible, true);
+  }
+  assert.ok(flow.evaluate({ ...job('a'), education: '硕士', experience: '1-3年' }, criteria).failed.includes('学历不符合'));
+  assert.ok(flow.evaluate({ ...job('a'), education: '本科', experience: '3-5年' }, criteria).failed.includes('工作年限不符合'));
+  assert.ok(flow.evaluate({ ...job('a'), location: '北京', education: '本科', experience: '1-3年' }, criteria).failed.includes('城市不符合'));
+  assert.equal(flow.evaluate(job('a'), criteria).unknown.length, 2);
+  assert.equal(flow.evaluate({ ...job('a'), education: '学历不限', experience: '经验不限' }, criteria).eligible, true);
+});
 test('自动执行者只领取当前平台及原稿的任务', async () => {
   const h=harness(); await h.call({type:'QUEUE_ADD',jobs:[job('a')],resumeId:'old',resumeHash:'old-hash'}); await h.call({type:'QUEUE_ADD',jobs:[job('b')],resumeId:'new',resumeHash:'new-hash'}); await h.call({type:'QUEUE_CONTROL',paused:false});
   assert.equal((await h.call({type:'QUEUE_CLAIM',owner:'runner',platform:'zhaopin',resumeId:'new',resumeHash:'new-hash'})).item.jobKey,'zhaopin:b');

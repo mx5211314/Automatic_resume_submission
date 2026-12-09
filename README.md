@@ -1,6 +1,6 @@
 # 简历搭子｜按岗位定制简历与自动投递
 
-当前版本 **1.3.1**。运行于 Chrome / Edge 的本地浏览器扩展：导入简历、配置模型并登录 BOSS 直聘或智联招聘后，选择城市、年限、学历、薪资等条件，自动搜索职位、读取完整 JD、生成定制简历、上传并处理申请或沟通。
+当前版本 **1.4.0**。运行于 Chrome / Edge 的本地浏览器扩展：导入简历、配置模型并登录 BOSS 直聘或智联招聘后，多选城市、年限和学历，选择薪资等条件，自动搜索职位、读取完整 JD、生成定制简历、上传并处理申请或沟通。支持星驰 gpt-6.1-sol 的 Responses 流式接口。
 
 ## 获取与安装
 
@@ -35,7 +35,7 @@
 
 扩展无需构建，运行文件和 PDF / DOCX 本机处理依赖均在 extension 中。
 
-    node --test extension/tests/background.test.cjs extension/tests/resume-engine.test.cjs extension/tests/workflow.test.cjs
+    node --test extension/tests/*.test.cjs
 
 浏览器测试需要 Playwright 和支持加载扩展的 Chromium / Edge。在已安装 Playwright 的环境中运行 node extension/tests/browser.cjs。也可通过环境变量指定本机运行库和浏览器：
 

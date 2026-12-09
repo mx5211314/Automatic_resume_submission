@@ -29,6 +29,14 @@ async function check(name, fn) {
   console.log('PASS ' + name);
 }
 
+async function choose(page, id, values) {
+  const picker = page.locator('#' + id);
+  await picker.evaluate(node => { node.open = true; });
+  for (const value of values) await picker.getByRole('checkbox', { name: value, exact: true }).check();
+  await picker.evaluate(node => { node.open = false; });
+}
+async function chosen(page, id) { return page.locator('#' + id + ' input[type=checkbox]:checked').evaluateAll(nodes => nodes.map(node => node.value).filter(Boolean)); }
+
 (async () => {
   await fs.mkdir(resultsDir, { recursive: true });
   const profile = await fs.mkdtemp(path.join(os.tmpdir(), 'jianli-extension-'));
@@ -205,22 +213,44 @@ async function check(name, fn) {
     await panel.locator('.advanced-filter-tools').evaluate(node => { node.open = true; });
     await panel.locator('#readNativeFilters').click();
     await panel.waitForSelector('#filter-experience');
-    const labels = await panel.locator('#filter-experience option').allTextContents();
+    const labels = await panel.locator('#filter-experience .multi-select-option span').allTextContents();
     assert.ok(labels.includes('1年以内'));
-    await panel.locator('#filter-experience').selectOption('1-3年');
+    await choose(panel, 'filter-experience', ['1-3年']);
     await nativePage.bringToFront();
     await panel.locator('#applyNativeFilters').click();
     await panel.waitForFunction(() => document.querySelector('#filterHint').textContent.includes('确认生效'));
     assert.equal(await nativePage.locator('select').inputValue(), '1-3年');
     await panel.locator('[role=tab][data-platform=zhaopin]').click();
     assert.equal(await panel.locator('#filter-experience').count(), 1);
-    assert.equal(await panel.locator('#filter-experience').inputValue(), '');
+    assert.deepEqual(await chosen(panel, 'filter-experience'), []);
     await panel.locator('#titles').fill('测试工程师');
     await panel.locator('#titles').dispatchEvent('change');
     await panel.locator('[role=tab][data-platform=boss]').click();
     assert.equal(await panel.locator('#titles').inputValue(), '后端开发');
-    assert.equal(await panel.locator('#filter-experience').inputValue(), '1-3年');
+    assert.deepEqual(await chosen(panel, 'filter-experience'), ['1-3年']);
     await nativePage.close();
+  });
+
+  await check('学历、经验和城市多选可保存恢复，平台单选放宽后按详情核对', async () => {
+    await choose(panel, 'filter-education', ['大专', '本科']);
+    await choose(panel, 'filter-experience', ['1年以内']);
+    await panel.locator('#cities').fill(''); await panel.locator('#cities').dispatchEvent('change');
+    await choose(panel, 'cityPicker', ['上海', '杭州']);
+    assert.equal(await panel.locator('#cities').inputValue(), '上海，杭州');
+    assert.deepEqual(await panel.evaluate(() => getPlatformSearchFilters().education), ['大专', '本科']);
+    const native = await context.newPage();
+    await native.route('https://www.zhipin.com/**', route => route.fulfill({ contentType: 'text/html', body: '<meta charset="utf-8"><div data-filter-key="education"><label>学历<select><option>学历不限</option><option>大专</option><option selected>本科</option></select></label></div><div data-filter-key="experience"><label>工作经验<select><option>经验不限</option><option>1年以内</option><option selected>1-3年</option></select></label></div>' }));
+    await native.goto('https://www.zhipin.com/web/geek/jobs?query=multi');
+    await native.bringToFront();
+    const applied = await send({ type: 'APPLY_PLATFORM_FILTERS', platform: 'boss', filters: { education: ['大专', '本科'], experience: ['1年以内', '1-3年'] } });
+    assert.equal(applied.ok, true); assert.deepEqual(applied.broadened.sort(), ['education', 'experience']);
+    assert.deepEqual(await native.locator('select').evaluateAll(nodes => nodes.map(node => node.value)), ['学历不限', '经验不限']);
+    await panel.reload(); await panel.evaluate(() => JobWorkspace.ready);
+    assert.deepEqual(await chosen(panel, 'filter-education'), ['大专', '本科']); assert.deepEqual(await chosen(panel, 'filter-experience'), ['1年以内', '1-3年']);
+    assert.deepEqual(await chosen(panel, 'cityPicker'), ['上海', '杭州']);
+    await panel.locator('[role=tab][data-platform=zhaopin]').click(); assert.deepEqual(await chosen(panel, 'filter-education'), []);
+    await panel.locator('[role=tab][data-platform=boss]').click(); assert.deepEqual(await chosen(panel, 'filter-education'), ['大专', '本科']);
+    await native.close();
   });
 
   await check('本机导入 TXT、DOCX、PDF，简历方向独立识别和保存', async () => {
@@ -246,6 +276,27 @@ async function check(name, fn) {
     assert.ok((await panel.locator('#resume').inputValue()).includes('测试用例'));
     assert.ok(!(await panel.locator('#resume').inputValue()).includes('Linux'));
     await panel.locator('#preferredTitles').fill(''); await panel.locator('#filterBy').selectOption('all');
+  });
+
+  await check('Responses 连接测试只发测试句，解析 SSE；中断保留已有草稿', async () => {
+    await panel.locator('.model-setup').evaluate(node => { node.open = true; });
+    await panel.locator('#modelEndpoint').fill('https://model.fixture.test'); await panel.locator('#modelName').fill('responses-fixture');
+    await panel.evaluate(() => { chrome.permissions.request = (request, cb) => cb(true); });
+    const previous = await panel.locator('#draft').innerText();
+    let requested;
+    await panel.route('https://model.fixture.test/**', async route => {
+      requested = { url: route.request().url(), body: route.request().postDataJSON() };
+      return route.fulfill({ contentType: 'text/event-stream', body: 'event: response.output_text.delta\ndata: {"type":"response.output_text.delta","delta":"OK"}\n\nevent: response.completed\ndata: {"type":"response.completed","response":{"status":"completed","output":[]}}\n\n' });
+    });
+    await panel.locator('#testModel').click(); await panel.waitForFunction(() => document.querySelector('#modelStatus').textContent.includes('连接成功'));
+    assert.equal(requested.url, 'https://model.fixture.test/v1/responses'); assert.equal(requested.body.stream, true);
+    assert.deepEqual(requested.body.input, [{ role: 'user', content: [{ type: 'input_text', text: '只回复 OK' }] }]);
+    assert.equal(await panel.locator('#draft').innerText(), previous);
+    await panel.unroute('https://model.fixture.test/**');
+    await panel.route('https://model.fixture.test/**', route => route.fulfill({ contentType: 'text/event-stream', body: 'data: {"type":"response.output_text.delta","delta":"半截"}\n\n' }));
+    await panel.locator('#testModel').click(); await panel.waitForFunction(() => document.querySelector('#modelStatus').textContent.includes('response.completed'));
+    assert.equal(await panel.locator('#draft').innerText(), previous);
+    await panel.unroute('https://model.fixture.test/**');
   });
 
   await check('按 JD 改写、问候语、独立稿保存及失败保留旧稿（模型固定响应）', async () => {
@@ -277,6 +328,18 @@ async function check(name, fn) {
     assert.ok((await panel.locator('#draft').innerText()).includes('人工确认后的补充'));
     assert.equal(await panel.locator('#greeting').inputValue(), '已手动核对的本岗位问候语');
     await panel.unroute('https://model.fixture.test/**');
+    await panel.locator('#modelEndpoint').fill('https://model.fixture.test/v1/responses');
+    const savedDraft = await panel.locator('#draft').innerText();
+    const savedGreeting = await panel.locator('#greeting').inputValue();
+    const savedVersions = await panel.evaluate(() => JSON.stringify(JobWorkspace.versions()));
+    await panel.route('https://model.fixture.test/**', route => route.fulfill({ contentType: 'text/event-stream', body: 'data: {"type":"response.output_text.delta","delta":"未完成的简历"}\n\n' }));
+    await panel.locator('#tailorResume').click();
+    await panel.waitForFunction(() => document.querySelector('#tailorStatus').textContent.includes('response.completed'));
+    assert.equal(await panel.locator('#draft').innerText(), savedDraft);
+    assert.equal(await panel.locator('#greeting').inputValue(), savedGreeting);
+    assert.equal(await panel.evaluate(() => JSON.stringify(JobWorkspace.versions())), savedVersions);
+    await panel.unroute('https://model.fixture.test/**');
+    await panel.locator('#modelEndpoint').fill('https://model.fixture.test/v1/chat/completions');
     await panel.route('https://model.fixture.test/**', route => route.fulfill({ status: 503, headers: { 'Access-Control-Allow-Origin': '*' }, body: 'fixture failure' }));
     await panel.locator('#tailorResume').click();
     await panel.waitForFunction(() => document.querySelector('#tailorStatus').textContent.includes('503'));
@@ -470,7 +533,7 @@ async function check(name, fn) {
     await send({ type: 'STOP_JOB_SEARCH' });
     await panel.locator('[role=tab][data-platform=zhaopin]').click();
     await panel.locator('#titles').fill('软件测试工程师'); await panel.locator('#cities').fill('上海');
-    await panel.locator('#filter-experience').selectOption('1-3年'); await panel.locator('#filter-education').selectOption('本科');
+    await choose(panel, 'filter-experience', ['1-3年']); await choose(panel, 'filter-education', ['本科']);
     await panel.locator('.model-setup').evaluate(node => { node.open = true; }); await panel.locator('#allowModel').check();
     await panel.evaluate(() => { chrome.permissions.contains = (request,cb) => cb(true); chrome.permissions.request = (request,cb) => cb(true); });
     await context.addInitScript(() => { if (location.protocol === 'chrome-extension:') { chrome.permissions.contains = (request,cb) => cb(true); chrome.permissions.request = (request,cb) => cb(true); } });
@@ -498,9 +561,9 @@ async function check(name, fn) {
     let state;
     for(let i=0;i<60;i++){state=await runner.evaluate(()=>new Promise(resolve=>chrome.storage.local.get({deliveryRecords:{},applicationQueue:[],autopilotRun:{}},resolve))); if(state.deliveryRecords['zhaopin:auto-oneclick']?.state==='applied')break;await runner.waitForTimeout(100);}
     assert.equal(state.deliveryRecords['zhaopin:auto-oneclick'].state,'applied');
-    assert.equal(state.autopilotRun.status,'running'); assert.equal(state.autopilotRun.search.filters.experience,'1-3年');
+    assert.equal(state.autopilotRun.status,'running'); assert.deepEqual(state.autopilotRun.search.filters.experience,['1-3年']);
     await runner.reload(); await runner.waitForFunction(()=>document.querySelector('#autopilotStatus').textContent.includes('任务页已刷新'));
-    assert.equal(await runner.locator('#filter-experience').inputValue(),'1-3年');
+    assert.deepEqual(await chosen(runner, 'filter-experience'),['1-3年']);
     assert.equal(await runner.locator('#cities').inputValue(),'上海');
     assert.equal(await detailPage.evaluate(()=>window.applyCount),1,'刷新不会自动重复申请');
     await panel.goto('chrome-extension://'+id+'/sidepanel.html'); await panel.evaluate(()=>JobWorkspace.ready);

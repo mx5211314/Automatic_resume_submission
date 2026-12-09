@@ -97,6 +97,17 @@ test('多个意向城市分别建立搜索任务，不只搜索第一个城市',
   assert.ok(h.created.some(item=>new URL(item.values.url).searchParams.get('city')==='101210100'));
 });
 
+test('多选筛选值跟随每个城市任务保存，后台重建后仍为数组', async () => {
+  const h = harness();
+  const result = await h.call({ type: 'START_JOB_SEARCH', keyword: '测试', city: '上海，杭州', filters: { education: ['大专', '本科', '本科', 42], experience: ['在校/应届', '1-3年'] } });
+  assert.equal(result.started, 2);
+  const restarted = harness({ state: h.state });
+  for (const search of result.searches) {
+    const page = await restarted.call({ type: 'GET_PAGE_TASK' }, { tab: { id: search.tabId } });
+    assert.deepEqual(clone(page.task.filters), { education: ['大专', '本科'], experience: ['在校/应届', '1-3年'] });
+  }
+});
+
 test('首个标签页尚未创建时立即停止', async () => {
   const h = harness({ holdTabs: true });
   const start = h.call({ type: 'START_JOB_SEARCH', keyword: 'Java,设计,测试' });

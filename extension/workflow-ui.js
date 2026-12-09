@@ -141,11 +141,11 @@
   async function validateModel() {
     if (!$('#resume').value.trim()) { $('#setup').open = true; throw new Error('请先导入一次原始简历'); }
     if (!$('#allowModel').checked || !$('#modelName').value.trim()) { $('.model-setup').open = true; throw new Error('请先完成一次模型设置并勾选数据发送同意'); }
-    var endpoint; try { endpoint = new URL($('#modelEndpoint').value); } catch (_) { $('.model-setup').open = true; throw new Error('请填写模型接口地址'); }
+    var model = window.getResumeModelSettings(), endpoint = new URL(model.endpoint);
     if (endpoint.username || endpoint.password || endpoint.search || endpoint.hash || endpoint.protocol !== 'https:' && !(endpoint.protocol === 'http:' && ['localhost', '127.0.0.1'].includes(endpoint.hostname))) throw new Error('模型接口需使用 HTTPS 或本机 HTTP 地址');
     var contains = await new Promise(function (resolve) { chrome.permissions.contains({ origins: [endpoint.origin + '/*'] }, resolve); });
     if (!contains) { var allowed = await new Promise(function (resolve) { chrome.permissions.request({ origins: [endpoint.origin + '/*'] }, resolve); }); if (!allowed) throw new Error('模型接口未授权，本次未启动'); }
-    await store({ modelSettings: { endpoint: endpoint.href, model: $('#modelName').value.trim(), allow: true } });
+    await store({ modelSettings: model });
     await new Promise(function (resolve, reject) { chrome.storage.session.set({ resumeModelKey: $('#modelKey').value }, function () { if (chrome.runtime.lastError) reject(new Error(chrome.runtime.lastError.message)); else resolve(); }); });
   }
   async function pause() { ++startGeneration; running = false; collectRun = false; if (controller) controller.abort(); if (stopping) return; stopping = true; try { await send({ type: 'QUEUE_CONTROL', paused: true }); $('#pauseQueue').disabled = true; $('#runQueue').disabled = false; await refreshQueue(); } finally { stopping = false; } }

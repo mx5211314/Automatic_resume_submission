@@ -1,5 +1,5 @@
 'use strict';
-importScripts('platforms.js', 'workflow.js', 'workflow-background.js');
+importScripts('platforms.js', 'workflow.js', 'workflow-background.js', 'model-background.js');
 
 var recentSearches = [];
 var saveQueue = [];
@@ -465,7 +465,11 @@ function handleMessage(message, sender, sendResponse) {
     var keywords = keyword.split(/[,，;；\n]+/).map(function (value) { return value.trim().slice(0, 80); }).filter(function (value, index, list) { return value && list.indexOf(value) === index; }).slice(0, 5);
     if (!keywords.length) { sendResponse({ ok: false, error: '请先填写目标岗位' }); return; }
     var filters = {};
-    ['experience', 'education', 'salary', 'jobType'].forEach(function (key) { if (message.filters && typeof message.filters[key] === 'string') filters[key] = message.filters[key].slice(0, 80); });
+    ['experience', 'education', 'salary', 'jobType'].forEach(function (key) {
+      var value = message.filters && message.filters[key];
+      if (Array.isArray(value) && ['experience', 'education'].includes(key)) filters[key] = Array.from(new Set(value.filter(function (item) { return typeof item === 'string'; }).map(function (item) { return item.trim().slice(0, 80); }).filter(Boolean))).slice(0, 12);
+      else if (typeof value === 'string') filters[key] = value.slice(0, 80);
+    });
     var run = prepareSearchRun(platform, keywords, city, filters);
     searchStateReady.then(function () {
       createSearchTabs(platform, run, function (result) {
