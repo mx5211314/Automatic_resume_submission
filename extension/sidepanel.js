@@ -105,6 +105,9 @@ function renderJobs(jobs) {
     if (result.titleHit === false) labels.push('岗位名不同');
     if (result.cityHit === false) labels.push('城市不同');
     if (result.score != null && result.score < threshold) labels.push('低于偏好线');
+    if (result.conditions && result.conditions.failed.length) labels.push('不自动联系：' + result.conditions.failed.join('；'));
+    else if (result.conditions && job.descriptionKind !== 'detail') labels.push('待完整 JD 核对后才联系');
+    var receipts = window.getJobDeliverySummary && window.getJobDeliverySummary(job); if (receipts) labels.push(receipts);
     score.textContent = labels.join(' · ');
     bottom.appendChild(score);
     var when = document.createElement('span'); when.className = 'captured'; when.textContent = job.platform + ' · ' + new Date(job.capturedAt || Date.now()).toLocaleDateString(); bottom.appendChild(when);
@@ -154,10 +157,6 @@ $('#threshold').addEventListener('input', function () { $('#thresholdLabel').tex
 $('#threshold').addEventListener('change', function () { renderJobs(cachedJobs); });
 $('#sortBy').addEventListener('change', function () { renderJobs(cachedJobs); });
 $('#filterBy').addEventListener('change', function () { renderJobs(cachedJobs); });
-$('#saveProfile').addEventListener('click', function () {
-  var p = profile();
-  chrome.storage.local.set({ profile: p }, function () { if (chrome.runtime.lastError) { toast('保存失败：' + chrome.runtime.lastError.message); return; } dirtyDraft = false; toast('简历已保存在本机'); renderJobs(cachedJobs); if (selectedId) { var job = cachedJobs.find(function (j) { return j.id === selectedId; }); if (job) renderDraft(job); } });
-});
 $('#clearJobs').addEventListener('click', function () { var button = this; button.disabled = true; chrome.runtime.sendMessage({ type: 'CLEAR_JOBS' }, function (result) { button.disabled = false; if (chrome.runtime.lastError || !result || !result.ok) { toast('清空失败：' + (result && result.error || chrome.runtime.lastError && chrome.runtime.lastError.message || '请重试')); return; } selectedId = ''; dirtyDraft = false; renderJobs([]); $('#draft').textContent = '草稿会基于原简历中的真实内容重新排序，不会编造不存在的经历、技能或数字。'; $('#draft').classList.add('empty'); $('#matchInfo').textContent = ''; $('#copyDraft').disabled = true; $('#downloadDraft').disabled = true; toast('职位记录已清空'); }); });
 $('#draft').addEventListener('input', function () { if (!this.classList.contains('empty')) { dirtyDraft = true; $('#copyDraft').disabled = false; $('#downloadDraft').disabled = false; } });
 $('#copyDraft').addEventListener('click', async function () { try { await navigator.clipboard.writeText($('#draft').innerText); toast('草稿已复制'); } catch (_) { toast('复制失败，请手动选择文本'); } });
@@ -219,5 +218,5 @@ chrome.runtime.onMessage.addListener(function (message) { if (!message || stopBu
 var initialSearchToken = searchRequestToken;
 chrome.runtime.sendMessage({ type: 'GET_RECENT_SEARCH' }, function (result) { var error = chrome.runtime.lastError; if (error || !result || !result.ok || initialSearchToken !== searchRequestToken) return; renderSearches(result.searches || []); if (result.search) { var s = result.search; var note = '正在跟踪“' + s.keyword + '”的已打开职位页；新加载的职位会同步到本机。'; if (s.capturedCount) note += ' 本次已新增 ' + s.capturedCount + ' 个。'; showSearchStatus(note); } });
 $('#titles').addEventListener('keydown', function (event) { if (event.key === 'Enter') { event.preventDefault(); $('#startSearch').click(); } });
-chrome.storage.onChanged.addListener(function (changes, area) { if (area !== 'local') return; if (changes.profile) { var p = changes.profile.newValue || {}; $('#candidateName').value = p.name || ''; $('#resume').value = p.resume || ''; $('#preferredTitles').value = p.titles || ''; $('#preferredCities').value = p.cities || ''; $('#threshold').value = p.threshold == null ? 20 : p.threshold; $('#thresholdLabel').textContent = $('#threshold').value + '%'; dirtyDraft = false; } if (changes.jobs) renderJobs(changes.jobs.newValue || []); });
+chrome.storage.onChanged.addListener(function (changes, area) { if (area !== 'local') return; if (window.JobWorkspace) JobWorkspace.syncSource(changes); if (changes.jobs) renderJobs(changes.jobs.newValue || []); });
 load();

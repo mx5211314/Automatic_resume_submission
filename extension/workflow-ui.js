@@ -1,14 +1,27 @@
 'use strict';
 (function () {
   var owner = 'panel-' + Date.now().toString(36) + Math.random().toString(36).slice(2), running = false, pumping = false, controller, records = {}, reviewed = {}, settings = {}, pageCounts = {}, runPlatform = '', collectRun = false;
-  var autoRunId = new URL(location.href).searchParams.get('autopilot'), stopping = false, runCriteria = null, starting = false, startGeneration = 0;
+  var autoRunId = new URL(location.href).searchParams.get('autopilot'), stopping = false, runCriteria = null, runCriteriaHash = '', runSourceId = '', runSourceHash = '', starting = false, startGeneration = 0;
   function send(value) { return new Promise(function (resolve, reject) { chrome.runtime.sendMessage(value, function (result) { if (chrome.runtime.lastError || !result || !result.ok) reject(new Error(result && result.error || chrome.runtime.lastError && chrome.runtime.lastError.message || '操作未完成')); else resolve(result); }); }); }
   function read(defaults) { return new Promise(function (resolve) { chrome.storage.local.get(defaults, resolve); }); }
   function store(values) { return new Promise(function (resolve, reject) { chrome.storage.local.set(values, function () { if (chrome.runtime.lastError) reject(new Error(chrome.runtime.lastError.message)); else resolve(); }); }); }
   function replace(id) { var node = $(id), clone = node.cloneNode(true); node.replaceWith(clone); return clone; }
   function platform() { return $('#searchPlatform').value; }
-  function criteria() { return { titles: $('#hardTitles').value, cities: $('#hardCities').value, salaryMin: +$('#salaryMin').value || 0, blacklist: $('#companyBlacklist').value, excludeOutsource: $('#excludeOutsource').checked, skills: $('#preferredSkills').value, filters: window.getPlatformSearchFilters() }; }
-  function jobCriteria(job) { var id = RecruitmentPlatforms.fromHost(new URL(job.url).hostname); return running && runCriteria && id === runPlatform ? runCriteria : settings[id] || {}; }
+  function criteria() { var titles = $('#titles').value.trim(), cities = $('#cities').value.trim(), extraTitles = $('#hardTitles').value.trim(), extraCities = $('#hardCities').value.trim(); return { titles: titles || extraTitles, cities: cities || extraCities, additionalTitles: titles && extraTitles !== titles ? extraTitles : '', additionalCities: cities && extraCities !== cities ? extraCities : '', salaryMin: +$('#salaryMin').value || 0, blacklist: $('#companyBlacklist').value, excludeOutsource: $('#excludeOutsource').checked, skills: $('#preferredSkills').value, requireResumeMatch: true, minResumeScore: 50, filters: window.getPlatformSearchFilters() }; }
+  function jobCriteria(job, complete) { var id = RecruitmentPlatforms.fromHost(new URL(job.url).hostname), value = Object.assign({}, running && runCriteria && id === runPlatform ? runCriteria : id === platform() ? criteria() : settings[id] || {}); value.requireResumeMatch = complete === true || job.descriptionKind === 'detail'; value.minResumeScore = value.minResumeScore || 50; return value; }
+  function criteriaHash(value) { return JobWorkflow.hash(JSON.stringify(value)); }
+  function checkRunSource() { var source = JobWorkspace.current(); if (source.resumeId !== runSourceId || JobWorkflow.hash(source.original) !== runSourceHash) { running = false; collectRun = false; if (controller) controller.abort(); throw new Error('原始简历已切换或修改，任务已停止；请按当前简历重新启动'); } }
+  async function checkAutopilotSource() {
+    if (!autoRunId) return;
+    var data = await read({ autopilotRun: null, activeResumeId: '', profile: {} }), run = data.autopilotRun, source = JobWorkspace.current();
+    if (!run || run.id !== autoRunId) throw new Error('此自动任务已结束或已被替换，请从侧栏重新启动');
+    if (source.resumeId !== run.resumeId || JobWorkflow.hash(source.original) !== run.resumeHash || data.activeResumeId !== run.resumeId || JobWorkflow.hash(data.profile.resume || '') !== run.resumeHash) {
+      var note = '原始简历已切换或修改，旧任务保持暂停；请从侧栏按当前简历重新启动';
+      await send({ type: 'QUEUE_CONTROL', paused: true });
+      await send({ type: 'AUTOPILOT_STATUS', id: autoRunId, status: 'paused', note: note }).catch(function () {});
+      throw new Error(note);
+    }
+  }
   function saveSettings() { settings[platform()] = criteria(); settings.dailyLimit = Math.max(1, Math.min(200, +$('#dailyLimit').value || 20)); settings.pageLimit = Math.max(1, Math.min(20, +$('#pageLimit').value || 3)); settings.mode = $('#queueMode').value; settings.autoQueue = $('#autoQueue').checked; return store({ workflowSettings: settings }); }
   var conditions = document.createElement('details'); conditions.className = 'workflow-conditions';
   conditions.innerHTML = '<summary>必须满足的条件与优先项</summary><div class="setup-body"><label for="hardTitles">必须匹配的岗位词（多个词满足任一个）</label><input id="hardTitles" placeholder="例如：测试，测试开发"><label for="hardCities">必须匹配的城市</label><input id="hardCities" placeholder="例如：上海，杭州"><label for="salaryMin">最低月薪（元，区间下限不足时待核实）</label><input type="number" min="0" step="1000" id="salaryMin" placeholder="例如：10000"><label for="companyBlacklist">公司黑名单（逗号分隔）</label><textarea id="companyBlacklist" placeholder="不考虑的公司名称或关键词"></textarea><label class="consent"><input type="checkbox" id="excludeOutsource">排除描述中明确出现外包、派遣或付费培训的岗位</label><label for="preferredSkills">优先技能（用于排序，不作为硬条件）</label><input id="preferredSkills" placeholder="例如：Python，接口测试"></div>';
@@ -16,10 +29,23 @@
   var section = document.createElement('section'); section.className = 'workflow-section';
   section.innerHTML = '<div class="section-head"><div><h2>自动处理队列</h2><p>采集详情 → 按 JD 改写 → 绑定简历 → 按平台处理</p></div></div><div class="setup-body"><div class="grid"><div><label for="queueMode">处理方式</label><select id="queueMode"><option value="deliver">改写后按平台投递 / 沟通</option><option value="prepare">只准备定制稿</option></select></div><div><label for="dailyLimit">每日申请上限</label><input id="dailyLimit" type="number" min="1" max="200" value="20"></div><div><label for="pageLimit">每个搜索最多页数</label><input id="pageLimit" type="number" min="1" max="20" value="3"></div></div><label class="consent"><input id="autoQueue" type="checkbox" checked>开始搜索后，将通过条件的结果自动加入队列</label><div class="workspace-actions"><button id="queueSelected" class="secondary">加入当前岗位</button><button id="queueMatching" class="secondary">加入符合条件的岗位</button><button id="runQueue" class="primary">开始 / 继续自动处理</button><button id="pauseQueue" class="secondary" disabled>暂停</button></div><p id="queueStatus" class="hint" role="status">首次配置简历、平台登录和模型后，可连续处理队列。执行期间保持此工作区打开；中断会保留进度。</p><div id="queueList" class="queue-list"></div></div>';
   $('.jobs-section').after(section);
+  $('label[for="dailyLimit"]').textContent = '每日投递 / 联系岗位上限';
   var autoButton = document.createElement('button'); autoButton.id = 'startAutopilot'; autoButton.className = 'primary'; autoButton.textContent = '开始全自动找岗并投递';
   var autoNote = document.createElement('p'); autoNote.id = 'autopilotStatus'; autoNote.className = 'hint'; autoNote.setAttribute('role', 'status'); autoNote.textContent = '导入一次简历、设置一次模型。之后只选条件即可；自动读取 JD、定制简历、上传和投递。';
   $('#startSearch').before(autoButton, autoNote); $('#startSearch').textContent = '仅打开搜索页'; $('#startSearch').className = 'secondary';
   var globalPause = document.createElement('button'); globalPause.id = 'pauseAutopilot'; globalPause.className = 'secondary'; globalPause.textContent = '暂停全自动'; globalPause.hidden = true; autoNote.after(globalPause); globalPause.addEventListener('click', function () { pause().catch(function (error) { autoNote.textContent = error.message; }); });
+  var activity = document.createElement('div'); activity.className = 'activity-box'; activity.innerHTML = '<p id="searchPlan" class="hint"></p><p id="currentActivity" role="status">等待开始：只有完整 JD 与简历匹配后才联系招聘方。</p><p id="deliveryTotals" class="hint">问候已发送 0 · 文字简历已发送 0 · 附件已发送 0 · 已申请 0</p><div id="recentDelivery" class="record-list"></div>'; autoNote.after(activity);
+  function updateSearchPlan() { var roles = ResumeEngine.suggestRoles($('#resume').value), target = $('#titles').value.trim(); $('#searchPlan').textContent = '当前目标：' + (target || '请填写岗位或选用简历建议') + (roles.length ? '；简历建议：' + roles.map(function (role) { return role.title; }).join('、') : '') + '。按填写岗位搜索，完整 JD 再与简历核对后联系。'; }
+  function reportStage(job, note) { var text = [job.company, job.title, note].filter(Boolean).join(' · '); $('#currentActivity').textContent = text; $('#queueStatus').textContent = note + '：' + job.title; return store({ workflowActivity: { jobKey: JobWorkflow.jobKey(job), text: text, at: Date.now() } }); }
+  function renderDeliveryOverview() { var entries = Object.values(records).sort(function (a, b) { return (b.updatedAt || 0) - (a.updatedAt || 0); }), totals = [['greeting-sent', '问候已发送'], ['text-resume-sent', '文字简历已发送'], ['resume-sent', '附件已发送'], ['applied', '已申请']]; $('#deliveryTotals').textContent = '累计确认：' + totals.map(function (pair) { return pair[1] + ' ' + entries.filter(function (record) { return record.state === pair[0] || (record.events || []).some(function (event) { return event.state === pair[0]; }); }).length; }).join(' · '); var root = $('#recentDelivery'); root.textContent = ''; entries.slice(0, 5).forEach(function (record) { var row = document.createElement('p'), sent = (record.events || []).filter(function (event) { return event.state === 'greeting-sent' && event.messageText; }).pop(); row.textContent = [record.company, record.title, JobWorkflow.deliverySummary(record) || JobWorkflow.states[record.state] || record.state, record.note].filter(Boolean).join(' · ') + (sent ? '\n已发问候：' + sent.messageText : ''); root.appendChild(row); }); }
+  window.getJobDeliverySummary = function (job) { return JobWorkflow.deliverySummary(records[JobWorkflow.jobKey(job)]); };
+  ['#titles', '#cities', '#resume'].forEach(function (selector) { $(selector).addEventListener('change', updateSearchPlan); });
+  $('#titles').addEventListener('change', function () { $('#hardTitles').value = this.value; settings[platform()] = Object.assign({}, settings[platform()] || {}, { titles: this.value }); saveSettings().then(function () { renderJobs(cachedJobs); }).catch(function (error) { toast(error.message); }); });
+  $('#cities').addEventListener('change', function () { $('#hardCities').value = this.value; saveSettings().then(function () { renderJobs(cachedJobs); }).catch(function (error) { toast(error.message); }); });
+  document.addEventListener('search-platform-changed', function () { loadConditions(); updateSearchPlan(); renderJobs(cachedJobs); });
+  document.addEventListener('search-filters-changed', function () { saveSettings().then(function () { renderJobs(cachedJobs); }).catch(function (error) { toast(error.message); }); });
+  document.addEventListener('resume-source-changed', function () { updateSearchPlan(); renderJobs(cachedJobs); if (running) { try { checkRunSource(); } catch (error) { pause().then(function () { $('#queueStatus').textContent = error.message; if (autoRunId) return send({ type: 'AUTOPILOT_STATUS', id: autoRunId, status: 'paused', note: error.message }); }).catch(function () {}); } } });
+  document.addEventListener('resume-search-direction', function (event) { $('#hardTitles').value = event.detail.title; settings[platform()] = Object.assign({}, settings[platform()] || {}, { titles: event.detail.title, requireResumeMatch: true, minResumeScore: 50 }); saveSettings().catch(function (error) { toast(error.message); }); updateSearchPlan(); });
   $('.search-section h2').textContent = '选条件，全自动投递'; $('.search-section .section-head p').textContent = '自动搜索 → 读取 JD → 定制简历 → 上传投递';
   $('#targetJd').previousElementSibling.textContent = '自动读取的岗位要求（可选编辑）'; $('#targetJd').placeholder = '系统自动打开职位详情并读取完整 JD，无需复制粘贴。';
   var nativeTools = $('#readNativeFilters').parentElement, advancedFilters = document.createElement('details'); advancedFilters.className = 'advanced-filter-tools'; advancedFilters.innerHTML = '<summary>高级：更新平台原生筛选项</summary>'; nativeTools.before(advancedFilters); advancedFilters.appendChild(nativeTools);
@@ -48,7 +74,7 @@
     $('#bindingStatus').textContent = draft ? [job.company, job.title, '简历版本 ' + (draft.id || '旧版本'), '内容 ' + JobWorkflow.hash(draft.resume)].filter(Boolean).join(' · ') : '当前为整理预览，请生成定制稿，或编辑核对后保存为投递版本。';
     var versions = $('#jdVersions'); versions.textContent = ''; JobWorkspace.versions().sort(function (a, b) { return b.updatedAt - a.updatedAt; }).forEach(function (item) { versions.add(new Option(new Date(item.updatedAt).toLocaleString() + ' · ' + item.jd.slice(0, 26), item.key)); }); versions.value = current.key;
     var history = $('#draftHistory'); history.textContent = ''; JobWorkspace.history().forEach(function (item) { history.add(new Option(new Date(item.updatedAt).toLocaleString() + ' · ' + (item.source || '历史版本'), item.id)); }); $('#restoreHistory').disabled = !history.options.length;
-    var record = records[JobWorkflow.jobKey(job)]; $('#deliveryHistory').textContent = record ? (record.events || [record]).slice(-12).map(function (item) { return new Date(item.at || item.updatedAt).toLocaleString() + ' · ' + (JobWorkflow.states[item.state] || item.state) + '\n' + (item.binding ? '版本 ' + item.binding.variantId + ' / ' + item.binding.filename + '\n' : '') + (item.note || ''); }).join('\n\n') : '此岗位尚无外发记录。';
+    var record = records[JobWorkflow.jobKey(job)]; $('#deliveryHistory').textContent = record ? (record.events || [record]).slice(-12).map(function (item) { return new Date(item.at || item.updatedAt).toLocaleString() + ' · ' + (JobWorkflow.states[item.state] || item.state) + '\n' + (item.messageText ? '发送内容：' + item.messageText + '\n' : '') + (item.binding ? '版本 ' + item.binding.variantId + ' / ' + item.binding.filename + '\n' : '') + (item.note || ''); }).join('\n\n') : '此岗位尚无外发记录。';
   }
   document.addEventListener('tailored-draft-rendered', showCurrent);
   $('#factsReviewed').addEventListener('change', async function () { var checked = this.checked, current = await JobWorkspace.capture(); reviewed[signature(current.draft)] = checked; await store({ reviewedDrafts: reviewed }); showCurrent(); });
@@ -78,11 +104,11 @@
   function renderQueue(items, paused) {
     var root = $('#queueList'); root.textContent = ''; var count = {}; items.forEach(function (item) { count[item.state] = (count[item.state] || 0) + 1; });
     $('#queueStatus').textContent = (running && !paused ? '正在执行' : '已暂停') + ' · ' + Object.keys(count).map(function (state) { return (JobWorkflow.states[state] || state) + ' ' + count[state]; }).join(' / ') + (items.length ? '' : '队列为空');
-    items.slice(-50).reverse().forEach(function (item) { var row = document.createElement('div'); row.className = 'queue-row'; var title = document.createElement('strong'); title.textContent = item.job.title + ' · ' + (item.job.company || ''); var note = document.createElement('p'); note.textContent = (JobWorkflow.states[item.state] || item.state) + (item.note ? '：' + item.note : ''); row.append(title, note); if (['needs-action', 'failed', 'prepared'].includes(item.state)) { var retry = document.createElement('button'); retry.className = 'text-btn'; retry.textContent = '重新排队'; retry.onclick = function () { send({ type: 'QUEUE_UPDATE', id: item.id, state: 'queued', owner: owner }).then(refreshQueue).catch(function (error) { toast(error.message); }); }; row.appendChild(retry); } root.appendChild(row); });
+    items.slice(-50).reverse().forEach(function (item) { var row = document.createElement('div'); row.className = 'queue-row'; var title = document.createElement('strong'); title.textContent = item.job.title + ' · ' + (item.job.company || ''); var note = document.createElement('p'), history = JobWorkflow.deliverySummary(records[item.jobKey]); note.textContent = (history ? history + '；' : '') + (JobWorkflow.states[item.state] || item.state) + (item.note ? '：' + item.note : ''); row.append(title, note); if (['needs-action', 'failed', 'prepared'].includes(item.state)) { var retry = document.createElement('button'); retry.className = 'text-btn'; retry.textContent = '重新排队'; retry.onclick = function () { send({ type: 'QUEUE_UPDATE', id: item.id, state: 'queued', owner: owner }).then(refreshQueue).catch(function (error) { toast(error.message); }); }; row.appendChild(retry); } root.appendChild(row); });
   }
   async function refreshQueue() { var data = await send({ type: 'QUEUE_GET' }); renderQueue(data.items, data.paused); return data; }
   function matchingJobs() { return cachedJobs.filter(function (job) { var id = RecruitmentPlatforms.fromHost(new URL(job.url).hostname), result = JobWorkflow.evaluate(job, jobCriteria(job), $('#resume').value); return id === (running ? runPlatform : platform()) && !result.failed.length; }); }
-  async function enqueue(jobs) { var current = JobWorkspace.current(); return send({ type: 'QUEUE_ADD', jobs: jobs, resumeId: current.resumeId, resumeHash: JobWorkflow.hash(current.original) }); }
+  async function enqueue(jobs) { var current = JobWorkspace.current(); return send({ type: 'QUEUE_ADD', jobs: jobs, resumeId: current.resumeId, resumeHash: JobWorkflow.hash(current.original), criteriaHash: running ? runCriteriaHash : criteriaHash(criteria()) }); }
   async function addMatching() { var result = await enqueue(matchingJobs()); await refreshQueue(); return result; }
   $('#queueSelected').addEventListener('click', function () { var job = JobWorkspace.current().job; if (job) JobWorkspace.saveSource().then(function () { return enqueue([job]); }).then(refreshQueue).catch(function (error) { toast(error.message); }); });
   $('#queueMatching').addEventListener('click', function () { JobWorkspace.saveSource().then(saveSettings).then(addMatching).catch(function (error) { toast(error.message); }); });
@@ -91,12 +117,13 @@
     var local = await read({ jobs: [] }), job = local.jobs.find(function (job) { return JobWorkflow.jobKey(job) === item.jobKey; }) || item.job;
     var id = RecruitmentPlatforms.fromHost(new URL(job.url).hostname), result = JobWorkflow.evaluate(job, jobCriteria(job), $('#resume').value);
     if (result.failed.length) return { state: 'skipped', note: result.failed.join('；') };
-    $('#queueStatus').textContent = '正在采集完整 JD：' + job.title;
+    await reportStage(job, '正在读取完整 JD，尚未打招呼');
     var detail = await send({ type: 'FETCH_JOB_DETAIL', url: job.url }); job = JobWorkflow.mergeDetail(job, detail.job);
     if (!running) return { state: 'needs-action', note: '已暂停，未继续生成或投递' };
-    result = JobWorkflow.evaluate(job, jobCriteria(job), $('#resume').value);
-    if (!result.eligible) return { state: autoRunId || result.failed.length ? 'skipped' : 'needs-action', note: result.failed.concat(result.unknown).join('；') };
-    $('#queueStatus').textContent = '正在按 JD 改写：' + job.title; controller = new AbortController(); var timer = setTimeout(function () { controller.abort(); }, 90000), draft;
+    checkRunSource();
+    result = JobWorkflow.evaluate(job, jobCriteria(job, true), source.original);
+    if (!result.eligible) return { state: autoRunId || result.failed.length ? 'skipped' : 'needs-action', note: result.failed.concat(result.unknown).join('；') + '；未打招呼' };
+    await reportStage(job, '技能匹配 ' + result.matched.length + '/' + (result.matched.length + result.missing.length) + '，正在定制简历与问候语'); controller = new AbortController(); var timer = setTimeout(function () { controller.abort(); }, 90000), draft;
     try { draft = await JobWorkspace.generate(job, controller.signal);
       var issues = JobWorkflow.review(source.original, draft.resume + '\n' + draft.greeting).issues;
       if (autoRunId && issues.length) { $('#queueStatus').textContent = '自动修正无依据表述：' + job.title; draft = await JobWorkspace.generate(job, controller.signal, { force: true, issues: issues }); issues = JobWorkflow.review(source.original, draft.resume + '\n' + draft.greeting).issues; if (issues.length) return { state: 'skipped', note: '自动重写后仍有新增事实，已跳过：' + issues.slice(0, 3).join('；') }; }
@@ -105,14 +132,15 @@
     draft = Object.assign({}, draft); var data = Object.assign({ job: job, draft: draft, queueId: item.id }, await packet(job, draft, settings.mode !== 'prepare'));
     if (settings.mode === 'prepare') return { state: 'prepared', note: '已保存本岗位定制简历和问候语', binding: data.binding };
     if (!running) return { state: 'prepared', note: '已暂停，定制稿已保存', binding: data.binding };
+    await reportStage(job, '材料已准备，正在进入对应岗位会话');
     var state = await send({ type: 'PREPARE_JOB_PAGE', url: job.url });
     if (id === 'boss') {
       if (!state.canGreet && !state.canSendResume) return { state: 'needs-action', note: '已自动尝试进入沟通，平台未提供可确认的岗位会话；已保留材料并继续下一岗位', binding: data.binding };
       var localRecords = await send({ type: 'GET_DELIVERY_RECORDS' }), record = localRecords.records[item.jobKey];
-      if (state.canGreet && !JobWorkflow.blocks(record, 'send-greeting')) { var greeted = await action('send-greeting', data); if (greeted.state !== 'greeting-sent') return { state: 'needs-confirmation', note: greeted.note, binding: data.binding }; }
+      if (state.canGreet && !JobWorkflow.blocks(record, 'send-greeting')) { await reportStage(job, '正在发送问候，等待平台新增消息回执'); var greeted = await action('send-greeting', data); if (greeted.state !== 'greeting-sent') return { state: 'needs-confirmation', note: greeted.note, binding: data.binding }; await reportStage(job, '问候已发送，正在检查附件权限'); }
       state = await send({ type: 'PREPARE_JOB_PAGE', url: job.url });
       if (state.canSendResume) await attachment(data, state);
-      if (!state.canSendResume || !state.canUploadResume && state.selectedResume !== data.binding.filename) { var sentText = await action('send-text-resume', data); return { state: sentText.state === 'text-resume-sent' ? 'text-resume-sent' : 'needs-confirmation', note: sentText.note, binding: data.binding }; }
+      if (!state.canSendResume || !state.canUploadResume && state.selectedResume !== data.binding.filename) { await reportStage(job, '附件入口未开放，正在发送简短文字简历'); var sentText = await action('send-text-resume', data); return { state: sentText.state === 'text-resume-sent' ? 'text-resume-sent' : 'needs-confirmation', note: sentText.note, binding: data.binding }; }
       if (state.selectedResume !== data.binding.filename) { if (!state.canUploadResume) return { state: 'needs-action', note: '请先在本岗位沟通页上传并选中定制附件', binding: data.binding }; var attached = await action('upload-resume', data); if (attached.state === 'resume-sent') return { state: 'resume-sent', note: attached.note, binding: data.binding }; if (attached.state !== 'resume-selected') return { state: 'needs-confirmation', note: attached.note, binding: data.binding }; }
       var sentResume = await action('send-resume', data); return { state: sentResume.state === 'resume-sent' ? 'resume-sent' : 'needs-confirmation', note: sentResume.note, binding: data.binding };
     }
@@ -124,9 +152,9 @@
   async function pump() {
     if (!running || pumping) return; pumping = true;
     try {
-      if (settings.autoQueue && collectRun) await addMatching();
-      var source = JobWorkspace.current(); var claim = await send({ type: 'QUEUE_CLAIM', owner: owner, platform: runPlatform, resumeId: source.resumeId, resumeHash: JobWorkflow.hash(source.original) });
-      if (claim.item) { var outcome; try { outcome = await processItem(claim.item); } catch (error) { outcome = { state: 'needs-action', note: !running || error.name === 'AbortError' ? '任务已暂停或模型超时；未重试外发' : error.message }; } await send(Object.assign({ type: 'QUEUE_UPDATE', id: claim.item.id, owner: owner }, outcome)); }
+      checkRunSource(); if (settings.autoQueue && collectRun) await addMatching();
+      var source = JobWorkspace.current(); var claim = await send({ type: 'QUEUE_CLAIM', owner: owner, platform: runPlatform, resumeId: source.resumeId, resumeHash: JobWorkflow.hash(source.original), criteriaHash: runCriteriaHash });
+      if (claim.item) { var outcome; try { outcome = await processItem(claim.item); } catch (error) { outcome = { state: 'needs-action', note: error.name === 'AbortError' ? '任务已暂停或模型超时；未重试外发' : error.message }; } await send(Object.assign({ type: 'QUEUE_UPDATE', id: claim.item.id, owner: owner }, outcome)); await reportStage(claim.item.job, (JobWorkflow.states[outcome.state] || outcome.state) + '：' + (outcome.note || '')); }
       else if (claim.empty && collectRun && settings.autoQueue) {
         var task = activeSearches.find(function (item) { return item.platform === runPlatform && item.status !== 'queued' && Number.isInteger(item.tabId); });
         var ready = !searchBusy && (!task || Date.now() - Math.max(task.openedAt || task.createdAt, task.lastCaptureAt || 0) > 5000);
@@ -134,16 +162,18 @@
         else if (ready) { var advanced = await send({ type: 'ADVANCE_SEARCH_TASK', platform: runPlatform, id: task && task.id }); renderSearches(advanced.searches); if (advanced.advanced) await new Promise(function (resolve) { setTimeout(resolve, 2000); }); else if (autoRunId && !advanced.searches.some(function (item) { return item.platform === runPlatform; })) { running = false; collectRun = false; await send({ type: 'QUEUE_CONTROL', paused: true }); await send({ type: 'AUTOPILOT_STATUS', id: autoRunId, status: 'complete', note: '本轮搜索条件已全部处理，投递结果已保存' }); } }
       }
       if (claim.paused) running = false; await refreshQueue();
-    } catch (error) { $('#queueStatus').textContent = error.message; }
+    } catch (error) { $('#queueStatus').textContent = error.message; if (!running) { await send({ type: 'QUEUE_CONTROL', paused: true }).catch(function () {}); if (autoRunId) await send({ type: 'AUTOPILOT_STATUS', id: autoRunId, status: 'paused', note: error.message }).catch(function () {}); } }
     finally { pumping = false; $('#runQueue').disabled = running; $('#pauseQueue').disabled = !running; if (running) setTimeout(pump, 1200); }
   }
   async function start() {
     if (running || starting) return; starting = true; var token = ++startGeneration;
-    try { await JobWorkspace.ready; await saveSettings(); await JobWorkspace.saveSource(); await validateModel();
+    try { await JobWorkspace.ready; await checkAutopilotSource(); await saveSettings(); await JobWorkspace.saveSource(); await validateModel(); await checkAutopilotSource();
       if (token !== startGeneration) return;
+      var source = JobWorkspace.current(), sourceHash = JobWorkflow.hash(source.original);
       await send({ type: 'QUEUE_CONTROL', paused: false });
       if (token !== startGeneration) { await send({ type: 'QUEUE_CONTROL', paused: true }); return; }
-      running = true; runPlatform = platform(); runCriteria = JSON.parse(JSON.stringify(settings[runPlatform] || {}));
+      var current = JobWorkspace.current(); if (current.resumeId !== source.resumeId || JobWorkflow.hash(current.original) !== sourceHash) { await send({ type: 'QUEUE_CONTROL', paused: true }); throw new Error('原始简历已切换或修改，请按当前简历重新启动'); }
+      running = true; runPlatform = platform(); runSourceId = source.resumeId; runSourceHash = sourceHash; runCriteria = JSON.parse(JSON.stringify(settings[runPlatform] || {})); runCriteriaHash = criteriaHash(runCriteria);
       if (autoRunId) { runCriteria.titles = runCriteria.titles || $('#titles').value; runCriteria.cities = runCriteria.cities || $('#cities').value; collectRun = true; await send({ type: 'AUTOPILOT_STATUS', id: autoRunId, status: 'running' }); }
       $('#runQueue').disabled = true; $('#pauseQueue').disabled = false; pump();
     } finally { starting = false; }
@@ -162,7 +192,7 @@
   autoButton.addEventListener('click', async function () {
     this.disabled = true;
     try { await JobWorkspace.ready; var search = window.getAutopilotSearch(); if (!search.keyword) { $('#titles').focus(); throw new Error('请填写一次目标岗位，其他条件直接选择即可'); }
-      await JobWorkspace.saveSource(); await validateModel(); $('#queueMode').value = 'deliver'; $('#autoQueue').checked = true; await saveSettings();
+      await JobWorkspace.saveSearch(); await JobWorkspace.saveSource(); await validateModel(); $('#queueMode').value = 'deliver'; $('#autoQueue').checked = true; await saveSettings();
       var result = await send({ type: 'AUTOPILOT_LAUNCH', search: search }); autoNote.textContent = result.existing ? '全自动任务已在运行，无需重复启动；可关闭侧栏。' : '已启动独立任务页：自动搜索、读取 JD、定制并投递。可以关闭侧栏，保留浏览器和任务页。';
     } catch (error) { autoNote.textContent = error.message; } finally { this.disabled = false; }
   });
@@ -170,25 +200,27 @@
   $('#pauseQueue').addEventListener('click', function () { pause().catch(function (error) { $('#queueStatus').textContent = error.message; }); });
   $('#stopSearch').addEventListener('click', function () { collectRun = false; if (running || starting) pause().catch(function (error) { $('#queueStatus').textContent = error.message; }); });
   conditions.addEventListener('change', function () { saveSettings().then(function () { renderJobs(cachedJobs); }).catch(function (error) { toast(error.message); }); });
-  function loadConditions() { var value = settings[platform()] || {}; $('#hardTitles').value = value.titles || ''; $('#hardCities').value = value.cities || ''; $('#salaryMin').value = value.salaryMin || ''; $('#companyBlacklist').value = value.blacklist || ''; $('#excludeOutsource').checked = !!value.excludeOutsource; $('#preferredSkills').value = value.skills || ''; }
+  function loadConditions() { var value = settings[platform()] || {}; $('#hardTitles').value = value.additionalTitles || $('#titles').value; $('#hardCities').value = value.additionalCities || $('#cities').value; $('#salaryMin').value = value.salaryMin || ''; $('#companyBlacklist').value = value.blacklist || ''; $('#excludeOutsource').checked = !!value.excludeOutsource; $('#preferredSkills').value = value.skills || ''; }
   document.querySelectorAll('.platform-tabs button').forEach(function (button) { button.addEventListener('click', loadConditions); });
-  chrome.storage.onChanged.addListener(function (changes, area) { if (area !== 'local') return; if (changes.deliveryRecords) { records = changes.deliveryRecords.newValue || {}; showCurrent(); } if (changes.applicationQueue || changes.queuePaused) refreshQueue().catch(function () {}); if (changes.queuePaused && changes.queuePaused.newValue && (running || starting)) { ++startGeneration; running = false; collectRun = false; if (controller) controller.abort(); } if (changes.autopilotRun) { var run = changes.autopilotRun.newValue; if (run) { globalPause.hidden = !['starting', 'running'].includes(run.status); autoNote.textContent = '全自动任务：' + ({ starting: '正在启动', running: '运行中，可关闭侧栏', paused: '已暂停，进度已保存', error: '需要处理', complete: '本轮完成' }[run.status] || run.status) + (run.note ? ' · ' + run.note : ''); if (autoRunId && (run.id !== autoRunId || !['starting', 'running'].includes(run.status))) { running = false; collectRun = false; if (controller) controller.abort(); } } } });
-  var baseMatches = getMatches; getMatches = function (job, resume) { var value = baseMatches(job, resume), id = RecruitmentPlatforms.fromHost(new URL(job.url).hostname); value.conditions = JobWorkflow.evaluate(job, settings[id] || {}, resume); return value; };
+  chrome.storage.onChanged.addListener(function (changes, area) { if (area !== 'local') return; if (changes.deliveryRecords) { records = changes.deliveryRecords.newValue || {}; showCurrent(); renderDeliveryOverview(); refreshQueue().catch(function () {}); } if (changes.workflowActivity && changes.workflowActivity.newValue) $('#currentActivity').textContent = changes.workflowActivity.newValue.text; if (changes.applicationQueue || changes.queuePaused) refreshQueue().catch(function () {}); if (changes.queuePaused && changes.queuePaused.newValue && (running || starting)) { ++startGeneration; running = false; collectRun = false; if (controller) controller.abort(); } if (changes.autopilotRun) { var run = changes.autopilotRun.newValue; if (run) { globalPause.hidden = !['starting', 'running'].includes(run.status); autoNote.textContent = '全自动任务：' + ({ starting: '正在启动', running: '运行中，可关闭侧栏', paused: '已暂停，进度已保存', error: '需要处理', complete: '本轮完成' }[run.status] || run.status) + (run.note ? ' · ' + run.note : ''); if (autoRunId && (run.id !== autoRunId || !['starting', 'running'].includes(run.status))) { running = false; collectRun = false; if (controller) controller.abort(); } } } });
+  var baseMatches = getMatches; getMatches = function (job, resume) { var value = baseMatches(job, resume), selected = jobCriteria(job); value.conditions = JobWorkflow.evaluate(job, selected, resume); value.score = value.conditions.score; value.matched = value.conditions.matched; value.missing = value.conditions.missing; value.jd = value.matched.concat(value.missing); value.titleHit = JobWorkflow.list(selected.titles).length ? JobWorkflow.list(selected.titles).some(function (title) { return JobWorkflow.titleMatches(job.title, title); }) : null; value.cityHit = JobWorkflow.list(selected.cities).length ? JobWorkflow.list(selected.cities).some(function (city) { return String(job.location || '').toLowerCase().includes(city.toLowerCase()); }) : null; return value; };
   var basePreferred = passesPreferredFilter; passesPreferredFilter = function (value, resume, threshold) { return (!value.conditions || value.conditions.eligible) && basePreferred(value, resume, threshold); };
-  var baseRender = renderDraft; renderDraft = function (job) { baseRender(job); var result = JobWorkflow.evaluate(job, settings[RecruitmentPlatforms.fromHost(new URL(job.url).hostname)] || {}, $('#resume').value), node = document.createElement('p'); node.className = 'condition-summary'; node.textContent = ['条件：' + (result.failed.length ? result.failed.join('；') : result.unknown.length ? result.unknown.join('；') : '已满足当前硬条件'), result.matched.length ? '关联技能：' + result.matched.join('、') : '关联技能待核对', result.preferred.length ? '优先项：' + result.preferred.join('、') : ''].filter(Boolean).join('\n'); var old = $('#matchInfo .condition-summary'); if (old) old.remove(); $('#matchInfo').appendChild(node); };
-  Promise.all([JobWorkspace.ready, read({ workflowSettings: {}, reviewedDrafts: {}, deliveryRecords: {}, autopilotRun: null })]).then(async function (data) {
+  var baseRender = renderDraft; renderDraft = function (job) { baseRender(job); var result = JobWorkflow.evaluate(job, jobCriteria(job), $('#resume').value), node = document.createElement('p'); node.className = 'condition-summary'; node.textContent = ['条件：' + (result.failed.length ? result.failed.join('；') : result.unknown.length ? result.unknown.join('；') : '已满足当前硬条件'), result.matched.length ? '关联技能：' + result.matched.join('、') : '关联技能待核对', result.preferred.length ? '优先项：' + result.preferred.join('、') : ''].filter(Boolean).join('\n'); var old = $('#matchInfo .condition-summary'); if (old) old.remove(); $('#matchInfo').appendChild(node); };
+  Promise.all([JobWorkspace.ready, read({ workflowSettings: {}, reviewedDrafts: {}, deliveryRecords: {}, autopilotRun: null, workflowActivity: null })]).then(async function (data) {
     settings = data[1].workflowSettings || {}; reviewed = data[1].reviewedDrafts || {}; records = data[1].deliveryRecords || {}; $('#dailyLimit').value = settings.dailyLimit || 20; $('#pageLimit').value = settings.pageLimit || 3; $('#queueMode').value = settings.mode || 'deliver'; $('#autoQueue').checked = settings.autoQueue !== false;
+    renderDeliveryOverview(); updateSearchPlan(); if (data[1].workflowActivity) $('#currentActivity').textContent = data[1].workflowActivity.text;
     if (autoRunId) {
       var run = data[1].autopilotRun; autoButton.hidden = true; document.body.classList.add('autopilot-task'); document.title = '简历搭子 · 全自动任务'; autoNote.textContent = '此页执行全自动任务，保留此标签页即可；侧栏可以关闭。';
+      if (run && run.settings) { settings = JSON.parse(JSON.stringify(run.settings)); $('#dailyLimit').value = settings.dailyLimit || 20; $('#pageLimit').value = settings.pageLimit || 3; }
       if (!run || run.id !== autoRunId) { loadConditions(); await refreshQueue(); autoNote.textContent = '此任务已结束或已被新任务替换，请从侧栏启动。'; $('#runQueue').disabled = true; return; }
       if (run.status !== 'starting') {
-        window.restoreAutopilotSearch(run.search); loadConditions();
+        window.restoreAutopilotSearch(run.search); loadConditions(); updateSearchPlan();
         if (run.status === 'running') { await send({ type: 'QUEUE_CONTROL', paused: true }); await send({ type: 'AUTOPILOT_STATUS', id: autoRunId, status: 'paused', note: '任务页已刷新，进度已保存；点击开始 / 继续自动处理可继续' }); }
         else autoNote.textContent = '全自动任务：' + ({ paused: '已暂停，点击开始 / 继续自动处理可继续', complete: '本轮已完成', error: '需要处理' }[run.status] || run.status) + (run.note ? ' · ' + run.note : '');
         globalPause.hidden = true; showCurrent(); await refreshQueue(); renderJobs(cachedJobs); return;
       }
       var source = JobWorkspace.current(); if (source.resumeId !== run.resumeId || JobWorkflow.hash(source.original) !== run.resumeHash) throw new Error('启动期间原始简历已切换，请重新开始全自动');
-      window.restoreAutopilotSearch(run.search); loadConditions(); settings.autoQueue = true; $('#autoQueue').checked = true; $('#queueMode').value = 'deliver'; collectRun = true;
+      window.restoreAutopilotSearch(run.search); loadConditions(); updateSearchPlan(); settings.autoQueue = true; $('#autoQueue').checked = true; $('#queueMode').value = 'deliver'; collectRun = true;
       await send({ type: 'AUTOPILOT_STATUS', id: autoRunId, status: 'running' });
       await start(); if (running) $('#startSearch').click();
     } else { loadConditions(); var existing = data[1].autopilotRun; if (existing) { globalPause.hidden = !['starting', 'running'].includes(existing.status); autoNote.textContent = '全自动任务：' + ({ starting: '正在启动', running: '运行中，可关闭侧栏', paused: '已暂停', complete: '本轮已完成', error: '需要处理' }[existing.status] || existing.status) + (existing.note ? ' · ' + existing.note : ''); } }

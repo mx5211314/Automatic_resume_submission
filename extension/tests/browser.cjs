@@ -395,6 +395,7 @@ async function chosen(page, id) { return page.locator('#' + id + ' input[type=ch
   });
 
   await check('改写历史可恢复，不同手填 JD 独立存档，DOCX 可重新读取', async () => {
+    const historyJobId = await panel.locator('#jobs .job.selected').getAttribute('data-id');
     const rewritten = '软件测试工程师\n项目经历：编写测试用例，使用 Postman 与 JMeter 执行接口测试并跟进缺陷，协助团队定位问题。';
     await panel.locator('.model-setup').evaluate(node => { node.open = true; });
     await panel.locator('#modelEndpoint').fill('https://model.fixture.test/v1/chat/completions');
@@ -420,6 +421,7 @@ async function chosen(page, id) { return page.locator('#' + id + ' input[type=ch
     const extracted = await panel.evaluate(async data => { const file = new File([Uint8Array.from(atob(data), c => c.charCodeAt(0))], 'roundtrip.docx'); return ResumeImport.read(file); }, buffer.toString('base64'));
     assert.equal(extracted, rewritten);
     await panel.reload(); await countJobs(3);
+    await panel.locator('#jobs .job[data-id="' + historyJobId + '"]').click();
     assert.ok(await panel.locator('#jdVersions option').count() >= 2);
   });
 
@@ -764,6 +766,190 @@ async function chosen(page, id) { return page.locator('#' + id + ' input[type=ch
     await workspace.locator('#fontSize').selectOption('18');
     await panel.waitForFunction(() => document.querySelector('#fontSize').value === '18');
     await workspace.close();
+  });
+
+  await check('导入后端简历自动设定主方向，低关联岗位不联系且首页保留问候回执与原文', async () => {
+    await send({ type: 'STOP_JOB_SEARCH' }); await send({ type: 'QUEUE_CONTROL', paused: true });
+    for (const page of pagesByTabId.values()) if (!page.isClosed()) await page.unroute('https://www.zhipin.com/**');
+    await panel.evaluate(() => new Promise(resolve => chrome.storage.local.set({ jobs: [], deliveryRecords: {}, applicationQueue: [], autopilotRun: null, workflowActivity: null, workflowSettings: { autoQueue: true, mode: 'deliver', pageLimit: 1, dailyLimit: 20 }, platformSearchSettings: { boss: { keyword: '', city: '上海', filters: {} }, zhaopin: {} }, selectedPlatform: 'boss' }, resolve)));
+    await panel.reload(); await panel.evaluate(() => JobWorkspace.ready);
+    if (process.env.JIANLI_REAL_RESUME) {
+      await panel.locator('#setup').evaluate(node => { node.open = true; });
+      await panel.locator('#resumeFile').setInputFiles(process.env.JIANLI_REAL_RESUME);
+      await panel.waitForFunction(() => document.querySelector('#importStatus').textContent.includes('已导入'));
+      assert.equal(await panel.locator('#titles').inputValue(), 'Java 后端开发', '本机实际 PDF 的主方向应是 Java 后端');
+      assert.equal(await panel.locator('#roleSuggestions button').count(), 1);
+    }
+    const resume = 'Java 后端开发\n使用 Java、SpringBoot、SpringCloud、MyBatisPlus、MySQL 和 Redis 实现业务接口。\n项目通过 Linux、Nginx 和 Docker 部署，前端页面使用 Vue。';
+    const greeting = '您好，我的项目使用 Java、SpringBoot、MySQL 和 Redis 实现业务接口，希望进一步了解贵司的后端岗位。';
+    await panel.locator('#setup').evaluate(node => { node.open = true; });
+    await panel.locator('#resumeFile').setInputFiles({ name: '后端主方向验证.txt', mimeType: 'text/plain', buffer: Buffer.from(resume) });
+    await panel.waitForFunction(() => document.querySelector('#importStatus').textContent.includes('已导入'));
+    assert.equal(await panel.locator('#titles').inputValue(), 'Java 后端开发');
+    assert.equal(await panel.locator('#hardTitles').inputValue(), 'Java 后端开发');
+    assert.equal(await panel.locator('#filterBy').inputValue(), 'preferred');
+    assert.equal(await panel.locator('#roleSuggestions button').count(), 1);
+    assert.ok((await panel.locator('#searchPlan').innerText()).includes('Java 后端开发'));
+    let modelCalls = 0;
+    await panel.unroute('https://model.fixture.test/**'); await context.unroute('https://model.fixture.test/**');
+    await context.route('https://model.fixture.test/**', route => { modelCalls++; return route.fulfill({ contentType: 'application/json', headers: { 'Access-Control-Allow-Origin': '*' }, body: JSON.stringify({ choices: [{ message: { content: JSON.stringify({ resume, greeting, changes: ['整理已有后端项目'], gaps: [] }) } }] }) }); });
+    const specs = [{ key: 'backend-good', title: 'Java 开发工程师', company: '相关后端验证公司', jd: '负责 Java 服务端接口开发，使用 Spring Boot、Spring Cloud、MyBatis、MySQL 和 Redis 完成业务开发，参与接口联调、线上问题分析和服务维护，根据产品需求设计接口并编写业务代码。' }, { key: 'backend-distant', title: 'Java 开发工程师', company: '低关联验证公司', jd: '要求 Java、Python、Go、C++、Kubernetes、Terraform、Prometheus、Tableau，负责不同语言的基础设施开发和数据分析，维护容器平台、监控体系和报表，推动复杂基础设施建设与维护。' }, { key: 'backend-wrong-role', title: 'Python 数据分析师', company: '其他方向验证公司', jd: '要求 Python、Tableau、Power BI，负责数据分析。' }];
+    await context.route('https://www.zhipin.com/**', route => {
+      const url = new URL(route.request().url());
+      if (url.pathname === '/web/geek/jobs') return route.fulfill({ contentType: 'text/html', body: '<meta charset="utf-8">' + specs.map(spec => '<li class="job-card-wrapper"><a class="job-name" href="https://www.zhipin.com/job_detail/' + spec.key + '.html">' + spec.title + '</a><div class="company-name">' + spec.company + '</div><div class="job-area">上海</div><div class="salary">15-25K</div></li>').join('') });
+      const spec = specs.find(spec => url.pathname.includes(spec.key) || url.searchParams.get('jobId') === spec.key);
+      if (!spec) return route.fallback();
+      if (url.pathname.startsWith('/job_detail/')) return route.fulfill({ contentType: 'text/html', body: '<meta charset="utf-8"><h1 class="job-title">' + spec.title + '</h1><div class="company-name">' + spec.company + '</div><div class="job-area">上海</div><div class="salary">15-25K</div><section class="job-detail-body">' + spec.jd + '</section><a href="https://www.zhipin.com/web/geek/chat?bossId=' + spec.key + '&jobId=' + spec.key + '">立即沟通</a>' });
+      return route.fulfill({ contentType: 'text/html', body: '<meta charset="utf-8"><textarea class="chat-input"></textarea><button onclick="const p=document.createElement(\'p\');p.setAttribute(\'data-message-outgoing\',\'\');p.textContent=document.querySelector(\'textarea\').value;document.body.append(p);document.querySelector(\'textarea\').value=\'\'">发送</button>' });
+    });
+    await panel.locator('#setup').evaluate(node => { node.open = false; });
+    await panel.locator('.model-setup').evaluate(node => { node.open = true; });
+    await panel.locator('#modelEndpoint').fill('https://model.fixture.test/v1/chat/completions'); await panel.locator('#modelName').fill('fixture'); await panel.locator('#allowModel').check();
+    await context.addInitScript(() => { if (location.protocol === 'chrome-extension:') { chrome.permissions.contains = (request, cb) => cb(true); chrome.permissions.request = (request, cb) => cb(true); } });
+    await panel.evaluate(() => { chrome.permissions.contains = (request, cb) => cb(true); chrome.permissions.request = (request, cb) => cb(true); });
+    for (let i = 0; i < 3; i++) await prepareSearchTab();
+    await panel.locator('#startAutopilot').click();
+    await panel.waitForFunction(() => document.querySelector('#autopilotStatus').textContent.includes('已启动独立任务页'));
+    let runner, state;
+    for (let i = 0; i < 230; i++) {
+      for (const tab of await worker.evaluate(() => testNavigationQueue.splice(0))) { const page = pagesByTabId.get(tab.id); if (tab.url.includes('autopilot=')) runner = page; await page.goto(tab.url); }
+      state = await panel.evaluate(() => new Promise(resolve => chrome.storage.local.get({ autopilotRun: {}, applicationQueue: [], deliveryRecords: {} }, resolve)));
+      if (state.autopilotRun.status === 'complete') break;
+      await panel.waitForTimeout(150);
+    }
+    assert.equal(state.autopilotRun.status, 'complete', JSON.stringify(state));
+    assert.equal(modelCalls, 1, '只有匹配岗位调用改写和沟通');
+    assert.equal(state.applicationQueue.length, 2, '其他方向不进入处理队列');
+    const skipped = state.applicationQueue.find(item => item.jobKey === 'boss:backend-distant');
+    assert.equal(skipped.state, 'skipped'); assert.match(skipped.note, /简历技能匹配不足.*未打招呼/);
+    assert.equal(state.deliveryRecords['boss:backend-distant'], undefined);
+    assert.equal(state.deliveryRecords['boss:backend-wrong-role'], undefined);
+    assert.equal(state.deliveryRecords['boss:backend-good'].events.find(event => event.state === 'greeting-sent').messageText, greeting);
+    await panel.waitForFunction(() => document.querySelector('#deliveryTotals').textContent.includes('问候已发送 1'));
+    assert.match(await panel.locator('#deliveryTotals').innerText(), /文字简历已发送 1/);
+    assert.ok((await panel.locator('#recentDelivery').innerText()).includes(greeting));
+    assert.ok((await panel.locator('#queueList').innerText()).includes('问候已发送'));
+    assert.ok((await panel.locator('#currentActivity').innerText()).length > 10);
+    await panel.reload(); await panel.evaluate(() => JobWorkspace.ready);
+    await panel.waitForFunction(() => document.querySelector('#deliveryTotals').textContent.includes('问候已发送 1'));
+    assert.ok((await panel.locator('#recentDelivery').innerText()).includes(greeting));
+    await runner.close();
+  });
+
+  await check('手填多岗位优先，导入切换识别和刷新均保留意向，列表按简历与当前条件匹配', async () => {
+    await send({ type: 'STOP_JOB_SEARCH' }); await send({ type: 'QUEUE_CONTROL', paused: true });
+    await panel.evaluate(() => new Promise(resolve => chrome.storage.local.set({ jobs: [], applicationQueue: [], autopilotRun: null, workflowActivity: null, workflowSettings: { boss: { titles: 'Java 后端开发', cities: '北京' }, autoQueue: true, dailyLimit: 20 }, platformSearchSettings: { boss: { keyword: 'Python 开发，测试开发', city: '上海', filters: {} }, zhaopin: { keyword: '前端开发', city: '杭州', filters: {} } }, selectedPlatform: 'boss' }, resolve)));
+    await panel.reload(); await panel.evaluate(() => JobWorkspace.ready);
+    await panel.locator('#setup').evaluate(node => { node.open = true; });
+    const target = 'Python 开发，测试开发';
+    const resume = 'Python 开发与测试开发\n使用 Python、FastAPI、pytest、Selenium 和 Playwright 实现接口与自动化测试，编写测试用例。';
+    await panel.locator('#resumeFile').setInputFiles({ name: '多方向简历.txt', mimeType: 'text/plain', buffer: Buffer.from(resume) });
+    await panel.waitForFunction(() => document.querySelector('#importStatus').textContent.includes('已导入'));
+    const source = await panel.locator('#resumeLibrary').inputValue();
+    assert.equal(await panel.locator('#titles').inputValue(), target, '导入不得覆盖手填多岗位');
+    await panel.locator('#suggestRoles').click();
+    assert.equal(await panel.locator('#titles').inputValue(), target, '识别建议不得覆盖手填目标');
+    const roles = await panel.locator('#roleSuggestions').innerText(); assert.ok(roles.includes('Python 开发')); assert.ok(roles.includes('测试开发'));
+    assert.equal(await panel.locator('#hardTitles').inputValue(), target, '不能恢复旧 Java 条件');
+    assert.equal(await panel.locator('#hardCities').inputValue(), '上海', '不能恢复旧城市');
+    await panel.locator('#resumeFile').setInputFiles({ name: '切换后端简历.txt', mimeType: 'text/plain', buffer: Buffer.from('Java 后端开发\n使用 Java、Spring Boot、MyBatis、Redis 与 MySQL 进行接口开发。') });
+    await panel.waitForFunction(() => document.querySelector('#importStatus').textContent.includes('已导入 切换后端简历'));
+    assert.equal(await panel.locator('#titles').inputValue(), target);
+    await panel.locator('#resumeLibrary').selectOption(source);
+    assert.equal(await panel.locator('#titles').inputValue(), target, '切换简历不得改掉目标');
+    const jobs = [
+      { id: 'intent-python', title: 'Python 开发工程师', description: 'Python、FastAPI、pytest 接口开发', location: '上海' },
+      { id: 'intent-qa', title: '测试开发工程师', description: 'Python、pytest、Selenium、Playwright 自动化测试', location: '上海' },
+      { id: 'intent-java', title: 'Java 后端开发', description: 'Java、Spring Boot、MyBatis、MySQL', location: '上海' },
+      { id: 'intent-city', title: 'Python 开发工程师', description: 'Python、FastAPI、pytest 接口开发', location: '北京' }
+    ].map(job => ({ ...job, company: '意向条件验证公司', salary: '15-25K', descriptionKind: 'detail', platform: 'BOSS直聘', url: 'https://www.zhipin.com/job_detail/' + job.id + '.html', capturedAt: Date.now() }));
+    await panel.evaluate(jobs => new Promise(resolve => chrome.storage.local.set({ jobs, profile: { name: '', resume: document.querySelector('#resume').value, titles: 'Java 后端开发', cities: '北京', threshold: 20 } }, resolve)), jobs);
+    await panel.waitForFunction(() => document.querySelectorAll('#jobs .job').length === 2);
+    assert.deepEqual(await panel.locator('#jobs .job').evaluateAll(nodes => nodes.map(node => node.dataset.id).sort()), ['intent-python', 'intent-qa']);
+    await panel.reload(); await panel.evaluate(() => JobWorkspace.ready);
+    assert.equal(await panel.locator('#titles').inputValue(), target, '刷新后仍是原先填写岗位');
+    await panel.locator('#filterBy').selectOption('preferred');
+    await panel.waitForFunction(() => document.querySelectorAll('#jobs .job').length === 2);
+    await panel.locator('[role=tab][data-platform=zhaopin]').click();
+    assert.equal(await panel.locator('#titles').inputValue(), '前端开发');
+    assert.ok((await panel.locator('#searchPlan').innerText()).includes('当前目标：前端开发'));
+    await panel.locator('[role=tab][data-platform=boss]').click();
+    assert.equal(await panel.locator('#titles').inputValue(), target);
+    assert.equal(await panel.locator('#hardTitles').inputValue(), target);
+    await panel.locator('#titles').fill('测试开发'); await panel.locator('#titles').dispatchEvent('change');
+    await panel.waitForFunction(() => document.querySelectorAll('#jobs .job').length === 1);
+    assert.equal(await panel.locator('#jobs .job').getAttribute('data-id'), 'intent-qa');
+    await panel.reload(); await panel.evaluate(() => JobWorkspace.ready);
+    assert.equal(await panel.locator('#titles').inputValue(), '测试开发');
+    await panel.locator('#filterBy').selectOption('preferred');
+    await panel.waitForFunction(() => document.querySelectorAll('#jobs .job').length === 1);
+  });
+
+  await check('原生学历与薪资等条件修改后列表立即更新，高级岗位词严格生效', async () => {
+    await send({ type: 'STOP_JOB_SEARCH' }); await send({ type: 'QUEUE_CONTROL', paused: true });
+    const resume = 'Java 后端开发\nJava Spring Boot MySQL Redis，负责业务接口开发。';
+    const profile = { name: '', resume, titles: '', cities: '', threshold: 20 };
+    const jobs = [
+      { id: 'filter-bachelor', title: 'Java 后端工程师', education: '本科', salary: '15-18K' },
+      { id: 'filter-master', title: 'Java 后端工程师', education: '硕士', salary: '25-30K' },
+      { id: 'filter-bank', title: '银行 Java 开发工程师', education: '本科', salary: '5-8K' }
+    ].map(job => ({ ...job, description: 'Java Spring Boot MySQL Redis，负责业务接口开发。', experience: '1-3年', jobType: '全职', company: '筛选验证公司', location: '上海', descriptionKind: 'detail', platform: 'BOSS直聘', url: 'https://www.zhipin.com/job_detail/' + job.id + '.html', capturedAt: Date.now() }));
+    await panel.evaluate(({ jobs, profile }) => new Promise(resolve => chrome.storage.local.set({ jobs, profile, resumeLibrary: [{ id: 'filter-source', label: '条件测试原稿', ...profile }], activeResumeId: 'filter-source', applicationQueue: [], autopilotRun: null, workflowSettings: {}, platformFilterSchemas: {}, platformSearchSettings: { boss: { keyword: 'Java 后端开发', city: '上海', filters: {} }, zhaopin: {} }, selectedPlatform: 'boss' }, resolve)), { jobs, profile });
+    await panel.reload(); await panel.evaluate(() => JobWorkspace.ready);
+    await panel.locator('#filterBy').selectOption('preferred');
+    await panel.waitForFunction(() => document.querySelectorAll('#jobs .job').length === 3);
+    await choose(panel, 'filter-education', ['本科']);
+    await panel.waitForFunction(() => document.querySelectorAll('#jobs .job').length === 2, null, { timeout: 3000 });
+    await choose(panel, 'filter-experience', ['3-5年']);
+    await panel.waitForFunction(() => document.querySelectorAll('#jobs .job').length === 0);
+    await panel.locator('#filter-experience').evaluate(node => { node.open = true; });
+    await panel.locator('#filter-experience').getByRole('checkbox', { name: '3-5年', exact: true }).uncheck();
+    await panel.locator('#filter-experience').evaluate(node => { node.open = false; });
+    await panel.waitForFunction(() => document.querySelectorAll('#jobs .job').length === 2);
+    await panel.locator('#filter-jobType').selectOption('实习');
+    await panel.waitForFunction(() => document.querySelectorAll('#jobs .job').length === 0);
+    await panel.locator('#filter-jobType').selectOption('');
+    await panel.waitForFunction(() => document.querySelectorAll('#jobs .job').length === 2);
+    await panel.locator('#filter-salary').selectOption('10-20K');
+    await panel.waitForFunction(() => document.querySelectorAll('#jobs .job').length === 1);
+    assert.equal(await panel.locator('#jobs .job').getAttribute('data-id'), 'filter-bachelor');
+    await panel.locator('.workflow-conditions').evaluate(node => { node.open = true; });
+    await panel.locator('#hardTitles').fill('银行 Java 开发'); await panel.locator('#hardTitles').dispatchEvent('change');
+    await panel.waitForFunction(() => document.querySelectorAll('#jobs .job').length === 0);
+    await panel.locator('#filter-salary').selectOption('');
+    await panel.waitForFunction(() => document.querySelectorAll('#jobs .job').length === 1);
+    assert.equal(await panel.locator('#jobs .job').getAttribute('data-id'), 'filter-bank');
+    await panel.reload(); await panel.evaluate(() => JobWorkspace.ready);
+    await panel.locator('#filterBy').selectOption('preferred');
+    await panel.waitForFunction(() => document.querySelectorAll('#jobs .job').length === 1);
+    assert.equal(await panel.locator('#jobs .job').getAttribute('data-id'), 'filter-bank');
+    assert.deepEqual(await chosen(panel, 'filter-education'), ['本科']);
+  });
+
+  await check('跨页切换原稿同步版本，保存不覆盖旧原稿，旧自动任务继续前检查来源', async () => {
+    await send({ type: 'STOP_JOB_SEARCH' }); await send({ type: 'QUEUE_CONTROL', paused: true });
+    const first = { id: 'cross-qa', label: '测试原稿', name: '', resume: '软件测试工程师\n测试用例 接口测试 Postman JMeter', titles: '', cities: '', threshold: 20 };
+    const second = { id: 'cross-java', label: 'Java 原稿', name: '', resume: 'Java 后端开发\nJava Spring Boot MySQL Redis', titles: '', cities: '', threshold: 20 };
+    const run = { id: 'cross-source-lock', status: 'paused', resumeId: first.id, resumeHash: await panel.evaluate(resume => JobWorkflow.hash(resume), first.resume), search: { platform: 'boss', keyword: '测试工程师', city: '上海', filters: {} }, settings: { autoQueue: true, mode: 'deliver', dailyLimit: 20, boss: { titles: '测试工程师', cities: '上海', filters: {} } }, createdAt: Date.now() };
+    await panel.evaluate(({ first, second, run }) => new Promise(resolve => chrome.storage.local.set({ jobs: [], profile: first, resumeLibrary: [first, second], activeResumeId: first.id, applicationQueue: [], autopilotRun: run, queuePaused: true, workflowSettings: run.settings, platformSearchSettings: { boss: { keyword: '测试工程师', city: '上海', filters: {} }, zhaopin: {} }, selectedPlatform: 'boss', modelSettings: { allow: true, model: 'fixture-model', endpoint: 'https://model.fixture.test/v1/chat/completions' } }, resolve)), { first, second, run });
+    await panel.reload(); await panel.evaluate(() => JobWorkspace.ready);
+    const staleRunner = await context.newPage();
+    await staleRunner.goto('chrome-extension://' + id + '/sidepanel.html?autopilot=' + run.id); await staleRunner.evaluate(() => JobWorkspace.ready);
+    await panel.locator('#setup').evaluate(node => { node.open = true; });
+    await panel.locator('#resumeLibrary').selectOption(second.id);
+    await staleRunner.waitForFunction(resume => document.querySelector('#resume').value === resume, second.resume);
+    assert.equal((await staleRunner.evaluate(() => JobWorkspace.current())).resumeId, second.id, '正文和版本必须同时更新');
+    await staleRunner.evaluate(() => JobWorkspace.saveSource());
+    const saved = await staleRunner.evaluate(() => new Promise(resolve => chrome.storage.local.get({ activeResumeId: '', resumeLibrary: [] }, resolve)));
+    assert.equal(saved.activeResumeId, second.id);
+    assert.equal(saved.resumeLibrary.find(item => item.id === first.id).resume, first.resume, '不能把新正文写回旧简历');
+    await staleRunner.evaluate(() => { chrome.permissions.contains = (request, cb) => cb(true); chrome.permissions.request = (request, cb) => cb(true); });
+    await staleRunner.locator('#runQueue').click();
+    await staleRunner.waitForFunction(() => document.querySelector('#queueStatus').textContent.includes('原始简历'), null, { timeout: 3000 });
+    const after = await staleRunner.evaluate(() => new Promise(resolve => chrome.storage.local.get({ activeResumeId: '', queuePaused: false, autopilotRun: {} }, resolve)));
+    assert.equal(after.activeResumeId, second.id); assert.equal(after.queuePaused, true); assert.equal(after.autopilotRun.status, 'paused');
+    await staleRunner.close();
+    await panel.evaluate(() => new Promise(resolve => chrome.storage.local.set({ autopilotRun: null }, resolve)));
   });
 
   await check('所有字号在窄侧栏和展开设置中均无横向溢出，保存本轮界面', async () => {

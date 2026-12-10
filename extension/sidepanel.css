@@ -148,6 +148,10 @@ h2 { font-size: 1.125rem; line-height: 1.5; margin: 0 0 6px; }
 .diff-columns { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 12px; }
 .diff-columns pre { min-width: 0; white-space: pre-wrap; overflow-wrap: anywhere; font: inherit; font-size: 1rem; background: #f0f3e9; padding: 12px; max-height: 480px; overflow: auto; }
 #autopilotStatus { font-size: 1rem; line-height: 1.8; color: var(--dark); }
+.activity-box { background: #f0f3e9; border: 1px solid #b9c3a9; border-radius: 8px; padding: 12px; margin: 12px 0; overflow-wrap: anywhere; }
+.activity-box p { margin: 6px 0; }
+#currentActivity { font-weight: 650; line-height: 1.8; }
+#recentDelivery:empty { display: none; }
 .autopilot-task main, .workspace-page main { max-width: 960px; margin: auto; }
 .autopilot-task .search-section { border-color: #88a65c; }
 [hidden] { display: none !important; }

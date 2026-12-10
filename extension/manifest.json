@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "简历搭子｜本地求职助手",
-  "version": "1.4.0",
+  "version": "1.4.3",
   "description": "选择地点、年限、学历和薪资，一键自动搜索、读取 JD、定制简历并按平台投递。独立任务页持续执行，记录回执并防重复。",
   "permissions": ["storage", "sidePanel", "declarativeNetRequestWithHostAccess"],
   "optional_host_permissions": ["https://*/*", "http://localhost/*", "http://127.0.0.1/*"],

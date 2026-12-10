@@ -13,14 +13,27 @@
     { title: '新媒体运营', words: ['新媒体', '内容运营', '短视频', '用户增长', '公众号'] }
   ];
   function contains(text, word) {
-    var escaped = Array.from(word).map(function (char) { return '\\^$.*+?()[]{}|/'.includes(char) ? '\\' + char : char; }).join('');
-    return /[\u3400-\u9fff]/.test(word) ? text.toLowerCase().includes(word.toLowerCase()) : new RegExp('(^|[^a-z0-9])' + escaped + '(?=$|[^a-z0-9])', 'i').test(text);
+    text = String(text || '');
+    if (word === 'Spring Boot') word = 'Spring[ \t-]*Boot';
+    else if (word === 'Spring Cloud') word = 'Spring[ \t-]*Cloud';
+    else if (word === 'MyBatis') word = 'MyBatis(?:[ -]*Plus)?';
+    else {
+      var escaped = Array.from(word).map(function (char) { return '\\^$.*+?()[]{}|/'.includes(char) ? '\\' + char : char; }).join('');
+      return /[\u3400-\u9fff]/.test(word) ? text.toLowerCase().includes(word.toLowerCase()) : new RegExp('(^|[^a-z0-9])' + escaped + '(?=$|[^a-z0-9])', 'i').test(text);
+    }
+    return new RegExp('(^|[^a-z0-9])' + word + '(?=$|[^a-z0-9])', 'i').test(text);
   }
   function suggestRoles(resume) {
-    return directions.map(function (item) {
+    resume = String(resume || '');
+    var explicit = [/Java[ \t]*(?:后端|后台|服务端|开发|工程师)|(?:后端|后台|服务端)[ \t]*(?:开发|工程师|框架)/i, /软件测试|测试工程师|功能测试/, /测试开发|自动化测试工程师|\bSDET\b/i, /运维工程师|系统运维|Linux[ \t]*运维/i, /(?:DevOps|\bSRE\b)[ \t]*(?:工程师|运维)|求职[^\n]{0,12}(?:DevOps|SRE)/i, /前端开发|前端工程师|frontend[ \t]+(?:developer|engineer)/i, /Python[ \t]*(?:开发|工程师)|Django|FastAPI|Flask/i, /数据分析师|数据分析工程师/, /产品经理|产品规划/, /新媒体运营|内容运营|运营专员/];
+    var suggestions = directions.map(function (item, index) {
       var found = item.words.filter(function (word) { return contains(resume, word); });
-      return { title: item.title, evidence: found, score: found.length };
-    }).filter(function (item) { return item.score > 0; }).sort(function (a, b) { return b.score - a.score; }).slice(0, 5);
+      var named = explicit[index].test(resume);
+      if (index === 0 && !contains(resume, 'Java') && !contains(resume, 'Spring Boot') && !contains(resume, 'MyBatis')) named = false;
+      return { title: item.title, evidence: found, score: found.length + (named ? 6 : 0), explicit: named };
+    }).filter(function (item) { return item.explicit || item.evidence.length >= 2; }).sort(function (a, b) { return b.score - a.score; });
+    var best = suggestions[0];
+    return suggestions.filter(function (item) { return item.score >= Math.max(2, best.score * 0.7); }).slice(0, 3);
   }
   function tailorMessages(resume, job) {
     return [

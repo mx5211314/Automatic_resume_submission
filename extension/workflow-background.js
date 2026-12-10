@@ -38,27 +38,27 @@
     if (!validBinding(message.binding, key)) throw new Error('请先生成并绑定本岗位定制简历');
     var attempt = uid();
     await locked(async function () {
-      var data = await get({ deliveryRecords: {}, jobs: [], workflowSettings: {}, applicationQueue: [], queuePaused: true });
-      if (message.queueId) { var task = data.applicationQueue.find(function (entry) { return entry.id === message.queueId && entry.owner === message.owner && entry.state === 'processing' && entry.jobKey === key; }); if (data.queuePaused || !task || task.leaseUntil < Date.now()) throw new Error('队列已暂停或执行权失效，本次未发送'); }
+      var data = await get({ deliveryRecords: {}, jobs: [], workflowSettings: {}, applicationQueue: [], queuePaused: true, profile: {}, activeResumeId: '' });
+      if (message.queueId) { var task = data.applicationQueue.find(function (entry) { return entry.id === message.queueId && entry.owner === message.owner && entry.state === 'processing' && entry.jobKey === key; }); if (data.queuePaused || !task || task.leaseUntil < Date.now()) throw new Error('队列已暂停或执行权失效，本次未发送'); if (task.resumeId && (message.binding.resumeId !== task.resumeId || data.activeResumeId !== task.resumeId || JobWorkflow.hash(data.profile.resume || '') !== task.resumeHash)) throw new Error('原始简历已切换或修改，本次未发送，请重新启动任务'); }
       var record = resolveRecord(data, message.url) || { jobKey: key, title: message.binding.title, company: message.binding.company, events: [] };
       if (record.state === 'applied' || JobWorkflow.blocks(record, action)) throw new Error('此岗位已有提交或结果待核实，已阻止重复发送；请先核对投递记录');
-      if (action === 'apply') {
-        if (message.bindingConfirmed !== true) throw new Error('需要确认平台选中的简历与本次版本一致');
+      if (action === 'apply' && message.bindingConfirmed !== true) throw new Error('需要确认平台选中的简历与本次版本一致');
+      if (['apply', 'send-greeting', 'send-text-resume', 'send-resume', 'send-image'].includes(action)) {
         var limit = Math.max(1, Math.min(200, +data.workflowSettings.dailyLimit || 20));
-        var attempts = Object.values(data.deliveryRecords).reduce(function (n, entry) { return n + (entry.events || []).filter(function (event) { return event.action === 'apply' && event.day === day() && event.phase === 'attempt'; }).length; }, 0);
-        if (attempts >= limit) throw new Error('已达到今日投递上限（' + limit + '）');
+        var contacted = Object.keys(data.deliveryRecords).filter(function (recordKey) { return (data.deliveryRecords[recordKey].events || []).some(function (event) { return ['apply', 'send-greeting', 'send-text-resume', 'send-resume', 'send-image'].includes(event.action) && event.day === day() && event.phase === 'attempt'; }); });
+        if (!contacted.includes(key) && contacted.length >= limit) throw new Error('已达到今日投递 / 联系岗位上限（' + limit + '）');
       }
       append(record, { id: attempt, action: action, state: 'submitting', phase: 'attempt', day: day(), binding: message.binding, at: Date.now(), note: '已保存在途记录；刷新或中断后不会自动重投' }); data.deliveryRecords[key] = record; await set({ deliveryRecords: data.deliveryRecords });
     });
     var result;
     try { result = await sendTab(tab.id, { type: 'EXECUTE_DELIVERY_ACTION', action: action, greeting: String(message.greeting || '').slice(0, 500), textResume: String(message.textResume || '').slice(0, 1200), binding: message.binding, bindingConfirmed: message.bindingConfirmed, file: message.file || null }); }
     catch (error) { result = { ok: true, state: 'needs-confirmation', note: error.message + '；操作可能已执行，请在平台核对，未自动重试' }; }
-    await locked(async function () { var data = await get({ deliveryRecords: {} }); var record = data.deliveryRecords[key]; var finalState = result.state || (result.attempted ? 'needs-confirmation' : 'failed'); append(record, { id: attempt, action: action, state: finalState, binding: message.binding, at: Date.now(), note: result.note || result.error }); await set({ deliveryRecords: data.deliveryRecords }); });
+    await locked(async function () { var data = await get({ deliveryRecords: {} }); var record = data.deliveryRecords[key]; var finalState = result.state || (result.attempted ? 'needs-confirmation' : 'failed'); append(record, { id: attempt, action: action, state: finalState, binding: message.binding, at: Date.now(), messageText: action === 'send-greeting' ? String(message.greeting || '').slice(0, 500) : action === 'send-text-resume' ? String(message.textResume || '').slice(0, 1200) : '', note: result.note || result.error }); await set({ deliveryRecords: data.deliveryRecords }); });
     return result;
   }
   async function launchAutopilot(message) {
     var launch = await locked(async function () {
-      var data = await get({ autopilotRun: null, profile: {}, activeResumeId: '', modelSettings: {} });
+      var data = await get({ autopilotRun: null, profile: {}, activeResumeId: '', modelSettings: {}, workflowSettings: {} });
       if (data.autopilotRun && ['starting', 'running'].includes(data.autopilotRun.status)) {
         var existing = (await tabs()).find(function (tab) { return tab.id === data.autopilotRun.tabId; });
         if (existing || data.autopilotRun.status === 'starting' && Date.now() - data.autopilotRun.createdAt < 30000) return { existing: true, run: data.autopilotRun };
@@ -67,6 +67,8 @@
       if (!data.modelSettings.allow || !data.modelSettings.endpoint || !data.modelSettings.model) throw new Error('请先完成一次模型设置并同意用于自动队列');
       var search = message.search || {}; if (!['boss', 'zhaopin'].includes(search.platform) || !String(search.keyword || '').trim()) throw new Error('请选择平台并填写目标岗位');
       var run = { id: uid(), status: 'starting', search: { platform: search.platform, keyword: String(search.keyword).slice(0, 120), city: String(search.city || '').slice(0, 120), filters: search.filters || {} }, resumeId: data.activeResumeId, resumeHash: JobWorkflow.hash(data.profile.resume), createdAt: Date.now() };
+      run.settings = JSON.parse(JSON.stringify(data.workflowSettings));
+      run.settings[search.platform] = Object.assign({}, run.settings[search.platform] || {}, { titles: run.search.keyword, cities: run.search.city, filters: run.search.filters, requireResumeMatch: true });
       await set({ autopilotRun: run }); return { run: run };
     });
     if (launch.existing) return { ok: true, run: launch.run, existing: true };
@@ -84,7 +86,7 @@
     return locked(async function () {
       var data = await get({ applicationQueue: [], queuePaused: true, queueOwner: '', deliveryRecords: {}, jobs: [] }), items = data.applicationQueue;
       if (message.type === 'QUEUE_ADD') {
-        var added = 0; (message.jobs || []).slice(0, 100).forEach(function (job) { var key = JobWorkflow.jobKey(job); if (items.length >= 300 || !key || items.some(function (item) { return item.jobKey === key; }) || JobWorkflow.blocks(resolveRecord(data, job), 'apply')) return; items.push({ id: uid(), jobKey: key, job: job, resumeId: message.resumeId || '', resumeHash: message.resumeHash || '', state: 'queued', createdAt: Date.now(), updatedAt: Date.now() }); added++; });
+        var added = 0; (message.jobs || []).slice(0, 100).forEach(function (job) { var key = JobWorkflow.jobKey(job); if (items.length >= 300 || !key || items.some(function (item) { return item.jobKey === key && item.resumeId === (message.resumeId || '') && item.resumeHash === (message.resumeHash || '') && (item.criteriaHash || '') === (message.criteriaHash || ''); }) || JobWorkflow.blocks(resolveRecord(data, job), 'apply')) return; items.push({ id: uid(), jobKey: key, job: job, resumeId: message.resumeId || '', resumeHash: message.resumeHash || '', criteriaHash: message.criteriaHash || '', state: 'queued', createdAt: Date.now(), updatedAt: Date.now() }); added++; });
         await set({ applicationQueue: items }); return { ok: true, added: added, items: items, paused: data.queuePaused };
       }
       if (message.type === 'QUEUE_CONTROL') { data.queuePaused = message.paused !== false; await set({ queuePaused: data.queuePaused }); if (data.queuePaused) { var runData = await get({ autopilotRun: null }); if (runData.autopilotRun && ['starting', 'running'].includes(runData.autopilotRun.status)) { runData.autopilotRun.status = 'paused'; await set({ autopilotRun: runData.autopilotRun }); } } return { ok: true, items: items, paused: data.queuePaused }; }
@@ -92,7 +94,7 @@
         if (data.queuePaused) return { ok: true, paused: true };
         var active = items.find(function (item) { return item.state === 'processing'; });
         if (active) { if (active.leaseUntil > Date.now()) return { ok: true, busy: true }; active.state = 'needs-action'; active.note = '上次执行已中断，请核对后重新排队'; }
-        var item = items.find(function (item) { return item.state === 'queued' && (!message.platform || RecruitmentPlatforms.fromHost(new URL(item.job.url).hostname) === message.platform) && (!message.resumeId || item.resumeId === message.resumeId && item.resumeHash === message.resumeHash); });
+        var item = items.find(function (item) { return item.state === 'queued' && (!message.platform || RecruitmentPlatforms.fromHost(new URL(item.job.url).hostname) === message.platform) && (!message.resumeId || item.resumeId === message.resumeId && item.resumeHash === message.resumeHash) && (!message.criteriaHash || !item.criteriaHash || item.criteriaHash === message.criteriaHash); });
         if (!item) { await set({ applicationQueue: items }); return { ok: true, empty: true }; }
         item.state = 'processing'; item.owner = String(message.owner || '').slice(0, 100); item.leaseUntil = Date.now() + 180000; item.updatedAt = Date.now(); await set({ applicationQueue: items }); return { ok: true, item: item };
       }

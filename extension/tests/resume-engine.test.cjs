@@ -10,6 +10,18 @@ test('不同简历分别识别后端、测试和运维方向，不把 JavaScript
   assert.equal(engine.suggestRoles('Linux 运维，Nginx 部署监控，Shell 脚本')[0].title, '运维工程师');
   assert.ok(!engine.suggestRoles('JavaScript Vue React').some(role => role.title === 'Java 后端开发'));
 });
+
+test('后端主方向不因辅助部署或页面技能扩散，框架紧连写法仍能识别', () => {
+  const resume = '求职意向：Java 后端开发\nSpringBoot、SpringCloud、MyBatisPlus、MySQL、Redis。\n项目部署使用 Linux、Docker、Nginx，页面用 Vue 和 JavaScript。';
+  const suggestions = engine.suggestRoles(resume);
+  assert.deepEqual(suggestions.map(role => role.title), ['Java 后端开发']);
+  assert.ok(suggestions[0].evidence.includes('Spring Boot'));
+  assert.ok(suggestions[0].evidence.includes('MyBatis'));
+  assert.deepEqual(engine.suggestRoles('使用 SQL 查询结果，了解 Linux'), []);
+  assert.deepEqual(engine.suggestRoles(''), []);
+  const projectResume = '后端框架：Spring Boot、Spring Cloud Alibaba、MyBatis-Plus\n数据库：MySQL、Redis\nDevOps：Docker Compose、Linux、Git、Jenkins\n荣誉：Java 竞赛，负责前端接口联调与自测。';
+  assert.deepEqual(engine.suggestRoles(projectResume).map(role => role.title), ['Java 后端开发']);
+});
 test('改写按目标公司 JD 组织，不把求职筛选条件写成个人经历', () => {
   const messages = engine.tailorMessages('Python 测试用例，实际经验一年', { title: '测试开发', company: '目标公司', description: '要求接口测试、自动化与缺陷分析' });
   assert.match(messages[0].content, /改写简历/);

@@ -25,11 +25,12 @@
   filterBox.innerHTML = '<div id="nativeFilters" class="grid"></div><p id="filterHint" class="hint">先打开搜索页，展开筛选栏，再读取该平台实际选项。</p><div class="workspace-actions"><button id="readNativeFilters" class="secondary" type="button">读取平台筛选项</button><button id="applyNativeFilters" class="secondary" type="button">应用到当前搜索页</button></div>';
   platformSelect.after(filterBox);
   var filterPickers = {};
-  var cityPicker = MultiSelect.create({ id: 'cityPicker', label: '意向城市', searchable: true, max: 5, emptyText: '全国 / 不限城市', choices: ['北京', '上海', '广州', '深圳', '杭州', '成都', '南京', '武汉', '苏州', '西安', '重庆', '天津', '长沙', '郑州', '合肥', '厦门', '青岛', '济南', '宁波', '无锡', '福州', '沈阳', '长春', '哈尔滨', '昆明', '贵阳', '南宁', '石家庄', '南昌', '珠海', '东莞', '佛山', '中山', '惠州', '海口', '兰州', '乌鲁木齐', '温州', '嘉兴', '常州', '烟台', '绍兴', '金华', '徐州', '扬州', '南通', '泉州', '廊坊'], onChange: function (values) { $('#cities').value = values.join('，'); savePlatform().catch(report); } });
+  var cityPicker = MultiSelect.create({ id: 'cityPicker', label: '意向城市', searchable: true, max: 5, emptyText: '全国 / 不限城市', choices: ['北京', '上海', '广州', '深圳', '杭州', '成都', '南京', '武汉', '苏州', '西安', '重庆', '天津', '长沙', '郑州', '合肥', '厦门', '青岛', '济南', '宁波', '无锡', '福州', '沈阳', '长春', '哈尔滨', '昆明', '贵阳', '南宁', '石家庄', '南昌', '珠海', '东莞', '佛山', '中山', '惠州', '海口', '兰州', '乌鲁木齐', '温州', '嘉兴', '常州', '烟台', '绍兴', '金华', '徐州', '扬州', '南通', '泉州', '廊坊'], onChange: function (values) { $('#cities').value = values.join('，'); $('#cities').dispatchEvent(new Event('change', { bubbles: true })); } });
   var cityLabel = document.querySelector('label[for=cities]'); cityLabel.htmlFor = 'cityPicker'; cityLabel.textContent = '意向城市（可多选）';
   $('#cities').before(cityPicker.element); $('#cities').placeholder = '也可输入其他城市，逗号分隔，最多 5 个'; $('#cities').setAttribute('aria-label', '补充或编辑意向城市');
   function filters() { var output = {}; Object.keys(filterPickers).forEach(function (key) { var values = filterPickers[key].values(); if (values.length) output[key] = values; }); document.querySelectorAll('#nativeFilters select').forEach(function (select) { if (select.value) output[select.dataset.key] = select.value; }); return output; }
-  function savePlatform() { platformStates[platformSelect.value] = { keyword: $('#titles').value, city: $('#cities').value, filters: filters() }; return store('local', { platformSearchSettings: platformStates, platformFilterSchemas: schemas, selectedPlatform: platformSelect.value }); }
+  function savePlatform() { platformStates[platformSelect.value] = Object.assign({}, platformStates[platformSelect.value] || {}, { keyword: $('#titles').value, city: $('#cities').value, filters: filters() }); return store('local', { platformSearchSettings: platformStates, platformFilterSchemas: schemas, selectedPlatform: platformSelect.value }); }
+  function filtersChanged() { savePlatform().then(function () { document.dispatchEvent(new CustomEvent('search-filters-changed')); }).catch(report); }
   function renderFilters() {
     cityPicker.setValues($('#cities').value);
     var root = $('#nativeFilters'); root.textContent = ''; filterPickers = {};
@@ -40,14 +41,14 @@
       label.textContent = filterNames[key] + (['experience', 'education'].includes(key) ? '（可多选）' : ''); label.htmlFor = 'filter-' + key;
       var choices = schema && schema.fields && schema.fields[key] || commonFilters[key];
       if (['experience', 'education'].includes(key)) {
-        var picker = MultiSelect.create({ id: label.htmlFor, label: filterNames[key], choices: choices, values: values[key], onChange: function () { savePlatform().catch(report); } });
+        var picker = MultiSelect.create({ id: label.htmlFor, label: filterNames[key], choices: choices, values: values[key], onChange: filtersChanged });
         filterPickers[key] = picker; wrap.append(label, picker.element); root.appendChild(wrap); return;
       }
       var select = document.createElement('select'); select.id = label.htmlFor; select.dataset.key = key; select.add(new Option('不限', ''));
       choices.forEach(function (value) { select.add(new Option(value, value)); });
       if (values[key] && !choices.includes(values[key])) select.add(new Option(values[key], values[key]));
       select.value = values[key] || '';
-      select.addEventListener('change', function () { savePlatform().catch(report); }); wrap.append(label, select); root.appendChild(wrap);
+      select.addEventListener('change', filtersChanged); wrap.append(label, select); root.appendChild(wrap);
     });
     $('#filterHint').textContent = '学历、经验与城市可多选，同一项满足任一个即可。平台仅支持单选时放宽搜索，再读取详情逐项核对。';
   }
@@ -55,10 +56,10 @@
     savePlatform().catch(report); platformSelect.value = id;
     var state = platformStates[id] || {}; $('#titles').value = state.keyword || ''; $('#cities').value = state.city || '';
     tabs.querySelectorAll('button').forEach(function (button) { button.setAttribute('aria-selected', String(button.dataset.platform === id)); });
-    renderFilters(); store('local', { selectedPlatform: id }).catch(report);
+    renderFilters(); store('local', { selectedPlatform: id }).catch(report); document.dispatchEvent(new CustomEvent('search-platform-changed'));
   }
   platformSelect.addEventListener('change', function () { var id = platformSelect.value; var state = platformStates[id] || {}; $('#titles').value = state.keyword || ''; $('#cities').value = state.city || ''; renderFilters(); tabs.querySelectorAll('button').forEach(function (button) { button.setAttribute('aria-selected', String(button.dataset.platform === id)); }); });
-  ['#titles', '#cities'].forEach(function (selector) { $(selector).addEventListener('change', function () { if (selector === '#cities') cityPicker.setValues(this.value); savePlatform().catch(report); }); });
+  ['#titles', '#cities'].forEach(function (selector) { $(selector).addEventListener('change', function (event) { if (selector === '#cities') cityPicker.setValues(this.value); else { platformStates[platformSelect.value] = Object.assign({}, platformStates[platformSelect.value] || {}, { keywordSource: event.detail && event.detail.resumeSuggested ? 'resume' : 'manual' }); $('#preferredTitles').value = this.value; } savePlatform().catch(report); }); });
   $('#readNativeFilters').addEventListener('click', async function () {
     this.disabled = true; var id = platformSelect.value;
     try { var result = await send({ type: 'GET_PLATFORM_FILTERS', platform: id }); schemas[id] = result; if (platformSelect.value === id) renderFilters(); await savePlatform(); toast('已读取该平台实际筛选项'); } catch (error) { $('#filterHint').textContent = error.message; } finally { this.disabled = false; }
@@ -75,21 +76,44 @@
   importBox.innerHTML = '<label for="resumeLibrary">原始简历版本（专业不限）</label><select id="resumeLibrary"><option value="">当前简历</option></select><div class="workspace-actions"><label class="secondary file-label">导入 PDF / Word / 文本<input type="file" id="resumeFile" accept=".pdf,.docx,.txt,.md"></label><button type="button" id="newResume" class="secondary">新建版本</button><button type="button" id="removeResume" class="secondary">删除本版本</button></div><p class="hint" id="importStatus">支持后端、测试、运维及其他方向。扫描图片 PDF 需先 OCR；原始文件不上传。</p><button type="button" id="suggestRoles" class="secondary">从当前简历识别找岗方向</button><div id="roleSuggestions" class="role-suggestions"></div>';
   $('#setup .setup-body').prepend(importBox);
   function renderLibrary() { var select = $('#resumeLibrary'); select.textContent = ''; select.add(new Option('当前简历 / 未存为版本', '')); library.forEach(function (item) { select.add(new Option(item.label, item.id)); }); select.value = currentResumeId; }
-  async function saveLibrary(label) {
-    if (!$('#resume').value.trim()) return;
-    if (!currentResumeId && library.length >= 20) throw new Error('最多保存 20 份原始简历，请先删除不用的版本');
-    if (!currentResumeId) currentResumeId = Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
-    var item = library.find(function (entry) { return entry.id === currentResumeId; });
-    if (!item) { item = { id: currentResumeId }; library.push(item); }
-    Object.assign(item, profile(), { label: label || item.label || ($('#resume').value.split('\n').find(Boolean) || '原始简历').slice(0, 40), updatedAt: Date.now() });
-    await store('local', { resumeLibrary: library, activeResumeId: currentResumeId, profile: profile() }); renderLibrary();
+  function showRoleSuggestions(apply) {
+    var suggestions = ResumeEngine.suggestRoles($('#resume').value), root = $('#roleSuggestions'), state = platformStates[platformSelect.value] || {}, canApply = apply && (!$('#titles').value.trim() || state.keywordSource === 'resume'); root.textContent = '';
+    if (!suggestions.length) { root.textContent = '未识别到足够线索，请直接填写目标岗位；不限制简历专业。'; return []; }
+    function use(item) { $('#titles').value = item.title; $('#preferredTitles').value = item.title; $('#filterBy').value = 'preferred'; $('#sortBy').value = 'match'; $('#titles').dispatchEvent(new CustomEvent('change', { bubbles: true, detail: { resumeSuggested: true } })); saveLibrary().catch(report); document.dispatchEvent(new CustomEvent('resume-search-direction', { detail: { title: item.title, evidence: item.evidence } })); }
+    var summary = document.createElement('p'); summary.className = 'hint'; summary.textContent = '简历建议：' + suggestions[0].title + '；依据：' + suggestions[0].evidence.join('、') + '。按当前填写岗位搜索，联系前再核对简历；点击下方建议可主动更换目标。'; root.appendChild(summary);
+    suggestions.forEach(function (item) { var button = document.createElement('button'); button.className = 'secondary'; button.type = 'button'; button.textContent = item.title; button.title = '简历线索：' + item.evidence.join('、'); button.addEventListener('click', function () { use(item); }); root.appendChild(button); });
+    if (canApply) use(suggestions[0]); return suggestions;
   }
-  $('#saveProfile').addEventListener('click', function () { saveLibrary().catch(report); });
-  $('#resumeLibrary').addEventListener('change', function () {
+  async function saveLibrary(label) {
+    var sourceId = currentResumeId, value = profile(); if (!value.resume.trim()) return;
+    var latest = await read('local', { resumeLibrary: [], activeResumeId: '' });
+    if (currentResumeId !== sourceId || $('#resume').value !== value.resume || sourceId && latest.activeResumeId !== sourceId) throw new Error('原始简历已在其他页面切换或修改，请检查当前版本后重试');
+    var nextLibrary = latest.resumeLibrary || [];
+    if (!sourceId && nextLibrary.length >= 20) throw new Error('最多保存 20 份原始简历，请先删除不用的版本');
+    if (!sourceId) sourceId = Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
+    var item = nextLibrary.find(function (entry) { return entry.id === sourceId; });
+    if (!item) { item = { id: sourceId }; nextLibrary.push(item); }
+    Object.assign(item, value, { label: label || item.label || (value.resume.split('\n').find(Boolean) || '原始简历').slice(0, 40), updatedAt: Date.now() });
+    currentResumeId = sourceId; library = nextLibrary;
+    await store('local', { resumeLibrary: nextLibrary, activeResumeId: sourceId, profile: value }); renderLibrary();
+  }
+  function syncSource(changes) {
+    var previousId = currentResumeId, previousResume = $('#resume').value;
+    if (changes.resumeLibrary) library = changes.resumeLibrary.newValue || [];
+    if (changes.activeResumeId) currentResumeId = changes.activeResumeId.newValue || '';
+    var value = changes.profile ? changes.profile.newValue || {} : changes.activeResumeId ? library.find(function (item) { return item.id === currentResumeId; }) || {} : null;
+    if (value) { $('#candidateName').value = value.name || ''; $('#resume').value = value.resume || ''; $('#preferredTitles').value = value.titles || ''; $('#preferredCities').value = value.cities || ''; $('#threshold').value = value.threshold == null ? 20 : value.threshold; $('#thresholdLabel').textContent = $('#threshold').value + '%'; }
+    if (changes.resumeLibrary || changes.activeResumeId) renderLibrary();
+    if (previousId !== currentResumeId || previousResume !== $('#resume').value) { dirtyDraft = false; renderedJobId = ''; selectedVariantKey = ''; showRoleSuggestions(false); document.dispatchEvent(new CustomEvent('resume-source-changed')); }
+  }
+  $('#saveProfile').addEventListener('click', function () { saveLibrary().then(function () { dirtyDraft = false; toast('简历已保存在本机'); renderJobs(cachedJobs); }).catch(report); });
+  $('#resumeLibrary').addEventListener('change', async function () {
     currentResumeId = this.value; var entry = library.find(function (item) { return item.id === currentResumeId; });
     if (!entry) { $('#newResume').click(); return; }
     $('#candidateName').value = entry.name || ''; $('#resume').value = entry.resume || ''; $('#preferredTitles').value = entry.titles || ''; $('#preferredCities').value = entry.cities || ''; $('#threshold').value = entry.threshold == null ? 20 : entry.threshold; $('#thresholdLabel').textContent = $('#threshold').value + '%';
-    dirtyDraft = false; renderedJobId = ''; selectedVariantKey = ''; store('local', { profile: profile(), activeResumeId: currentResumeId }).catch(report); renderJobs(cachedJobs);
+    $('#preferredTitles').value = $('#titles').value;
+    dirtyDraft = false; renderedJobId = ''; selectedVariantKey = ''; var sourceId = currentResumeId;
+    try { await store('local', { profile: profile(), activeResumeId: sourceId }); if (currentResumeId !== sourceId) return; showRoleSuggestions(true); renderJobs(cachedJobs); document.dispatchEvent(new CustomEvent('resume-source-changed')); } catch (error) { report(error); }
   });
   $('#newResume').addEventListener('click', function () { currentResumeId = ''; $('#resumeLibrary').value = ''; $('#resume').value = ''; $('#candidateName').value = ''; $('#preferredTitles').value = ''; $('#preferredCities').value = ''; dirtyDraft = false; renderedJobId = ''; selectedVariantKey = ''; $('#greeting').value = ''; $('#changeNotes').textContent = ''; renderJobs(cachedJobs); $('#resume').focus(); });
   $('#removeResume').addEventListener('click', async function () {
@@ -102,12 +126,10 @@
   $('#resumeFile').addEventListener('change', async function () {
     var file = this.files[0]; if (!file) return;
     this.disabled = true; $('#importStatus').textContent = '正在本机提取简历文字…';
-    try { var text = await ResumeImport.read(file); currentResumeId = ''; $('#resume').value = text; dirtyDraft = false; renderedJobId = ''; selectedVariantKey = ''; await saveLibrary(file.name); await store('local', { profile: profile() }); renderJobs(cachedJobs); $('#importStatus').textContent = '已导入 ' + file.name + '。请检查提取结果，原始内容可在下方编辑。'; } catch (error) { $('#importStatus').textContent = error.message; } finally { this.disabled = false; this.value = ''; }
+    try { var text = await ResumeImport.read(file); currentResumeId = ''; $('#resume').value = text; $('#preferredTitles').value = $('#titles').value; dirtyDraft = false; renderedJobId = ''; selectedVariantKey = ''; await saveLibrary(file.name); showRoleSuggestions(true); $('#filterBy').value = 'preferred'; $('#sortBy').value = 'match'; await store('local', { profile: profile() }); renderJobs(cachedJobs); $('#importStatus').textContent = '已导入 ' + file.name + ($('#titles').value.trim() ? '；当前目标岗位：“' + $('#titles').value + '”，将结合简历核对匹配。' : '；请填写目标岗位。') + '请检查提取结果，原始内容可在下方编辑。'; document.dispatchEvent(new CustomEvent('resume-source-changed')); } catch (error) { $('#importStatus').textContent = error.message; } finally { this.disabled = false; this.value = ''; }
   });
   $('#suggestRoles').addEventListener('click', function () {
-    var suggestions = ResumeEngine.suggestRoles($('#resume').value); var root = $('#roleSuggestions'); root.textContent = '';
-    if (!suggestions.length) { root.textContent = '未识别到足够线索，请直接填写目标岗位；不限制简历专业。'; return; }
-    suggestions.forEach(function (item) { var button = document.createElement('button'); button.className = 'secondary'; button.type = 'button'; button.textContent = item.title; button.title = '简历线索：' + item.evidence.join('、'); button.addEventListener('click', function () { $('#titles').value = item.title; savePlatform().catch(report); }); root.appendChild(button); });
+    showRoleSuggestions(true);
   });
 
   var ai = document.createElement('details'); ai.className = 'setup model-setup';
@@ -199,6 +221,8 @@
   $('#fillGreeting').addEventListener('click', async function () { var job = selectedJob(); if (!job || !$('#greeting').value.trim()) return toast('请先生成或填写本岗位问候语'); try { var result = await send({ type: 'DELIVERY_ACTION', url: job.url, action: 'fill-greeting', greeting: $('#greeting').value, confirmed: true }); $('#deliveryStatus').textContent = result.note; } catch (error) { $('#deliveryStatus').textContent = error.message; } });
   window.JobWorkspace = {
     saveSource: async function () { await saveLibrary(); return this.current(); },
+    saveSearch: savePlatform,
+    syncSource: syncSource,
     current: function () { var job = selectedJob(), draft = variants[selectedVariantKey]; return { job: job, draft: draft || null, key: selectedVariantKey, resumeId: currentResumeId, original: $('#resume').value }; },
     history: function () { var draft = variants[selectedVariantKey]; return draft ? (draft.history || []).slice().reverse() : []; },
     versions: function () { var job = selectedJob(); if (!job) return []; var prefix = currentResumeId + ':' + JobWorkflow.hash($('#resume').value) + ':' + job.id + ':'; return Object.keys(variants).filter(function (key) { return key.startsWith(prefix); }).map(function (key) { return { key: key, id: variants[key].id, jd: variants[key].jd, updatedAt: variants[key].updatedAt }; }); },
