@@ -19,8 +19,7 @@
   ];
 
   function isLoginPage() {
-    return /login|signin|passport|security|captcha/i.test(location.pathname + location.search) ||
-      !!document.querySelector('input[type="password"], form[action*="login" i], [class*="login-modal" i]');
+    return RecruitmentPage.status().blocked;
   }
 
   function isSearchPage() {
@@ -97,23 +96,30 @@
 
   function extractDetail() {
     var selectors = platform === 'BOSS直聘'
-      ? ['.job-detail-section', '.job-detail-body', '.job-sec-text', '[class*="job-detail" i]', '[class*="job-sec-text" i]']
-      : ['[class*="job-detail" i]', '[class*="jobDescription" i]', '[class*="job-description" i]', '[class*="position-detail" i]'];
+      ? ['.job-sec-text', '.job-detail-section', '.job-detail-body', '[data-job-description]', '[class*="job-description" i]', '[class*="job-detail" i]']
+      : ['[data-job-description]', '.job-description', '[class*="jobDescription" i]', '[class*="job-description" i]', '[class*="position-detail" i]', '[class*="job-detail" i]'];
     var detail = '';
-    selectors.some(function (selector) { var node = document.querySelector(selector); if (!node) return false; detail = cleanText(node.innerText, 12000); return detail.length > 0; });
-    var root = document;
-    for (var i = 0; i < selectors.length; i += 1) {
-      var candidate = document.querySelector(selectors[i]);
-      if (candidate && candidate.innerText && candidate.innerText.length > 60) { root = candidate.parentElement || candidate; break; }
-    }
+    selectors.some(function (selector) { var nodes = Array.from(document.querySelectorAll(selector)).filter(RecruitmentPage.visible); var parts = []; nodes.forEach(function (node) { var value = cleanText(node.innerText, 12000); if (value && !parts.includes(value)) parts.push(value); }); var value = cleanText(parts.join('\n\n'), 12000); if (value.length > detail.length) detail = value; return detail.length >= 60; });
     var title = firstText(document, ['.job-name', '.job-title', '.name', 'h1', '[class*="job-title" i]', '[class*="position-name" i]']) || cleanText(document.title.split(/[-_|｜]/)[0], 180);
     var company = firstText(document, ['.company-name', '.company-info .name', '[class*="company-name" i]', '[class*="companyName" i]']);
     var salary = firstText(document, ['.salary', '[class*="salary" i]']);
     var locationText = firstText(document, ['.job-area', '[class*="job-area" i]', '[class*="location" i]']);
     // 详情容器缺失时不读取整页，避免把聊天内容或登录提示当成 JD。
-    if (!detail || detail.length < 40) return null;
+    if (!detail || detail.length < 60) return null;
     var requirementsText = firstText(document, ['[data-job-requirements]', '.job-limit', '.job-banner', '.summary-plane', '.job-summary', '.job-requirements', '[class*=job-requirements]', '[class*=job-summary]']);
     return Object.assign({ title: title || '职位详情', company: company, salary: salary, location: locationText, description: detail, descriptionKind: 'detail', url: location.href, platform: platform }, JobWorkflow.requirements({ requirements: requirementsText, description: detail }));
+  }
+  function detailFailure() {
+    var status = RecruitmentPage.status();
+    if (status.blocked) return { ok: false, state: status.state, error: status.error };
+    var diagnostics = { pageTitle: document.title.slice(0, 120), path: location.pathname, readyState: document.readyState };
+    var unavailable = Array.from(document.querySelectorAll('h1,h2,[role=alert],.job-status,.job-expired,[class*=job-offline],[class*=job-close]')).some(function (node) { return RecruitmentPage.visible(node) && /职位(?:已)?(?:下线|关闭|过期)|岗位(?:已)?(?:下线|关闭)|职位不存在|该职位已停止招聘/.test(node.innerText || ''); });
+    if (unavailable) return { ok: false, state: 'unavailable', error: '平台显示该职位已下线、关闭或不存在', diagnostics: diagnostics };
+    if (!isDetailPage()) return { ok: false, state: 'page-mismatch', error: '页面跳转后不是该岗位详情，请检查平台当前页面', diagnostics: diagnostics };
+    if (document.readyState !== 'complete') return { ok: false, state: 'loading', error: '岗位详情仍在加载，正在等待正文', diagnostics: diagnostics };
+    var candidates = Array.from(document.querySelectorAll('[data-job-description],.job-sec-text,.job-detail-section,.job-detail-body,[class*=job-description i],[class*=jobDescription i],[class*=position-detail i],[class*=job-detail i]')).filter(RecruitmentPage.visible);
+    diagnostics.containers = candidates.length; diagnostics.textLength = candidates.reduce(function (max, node) { return Math.max(max, cleanText(node.innerText, 12000).length); }, 0);
+    return { ok: false, state: candidates.length ? 'short-description' : 'missing-container', error: candidates.length ? '岗位正文不足 60 字，暂不能用于改写（当前 ' + diagnostics.textLength + ' 字）' : '页面已加载，但未识别到岗位正文区域；请检查当前平台页面', diagnostics: diagnostics };
   }
 
   function scheduleScan() {
@@ -183,6 +189,11 @@
       sendResponse({ ok: true });
       return;
     }
+    if (message.type === 'START_VISIBLE_JOB_SCAN') {
+      scanningEnabled = true; filtersReady = false; sentUrls.clear(); pendingUrls.clear();
+      if (observer && document.documentElement) observer.observe(document.documentElement, { childList: true, subtree: true });
+      sendResponse({ ok: true }); return;
+    }
     if (message.type === 'GET_BOSS_PAGE_STATUS') {
       sendResponse({ status: isLoginPage() ? 'login' : (isSearchPage() ? 'search' : 'other'), reason: statusMessage() });
       return;
@@ -197,10 +208,10 @@
       return;
     }
     if (message.type === 'SCAN_JOB_DETAIL') {
-      if (isLoginPage()) { sendResponse({ ok: false, state: 'login', error: '请先完成平台登录或验证' }); return; }
+      var pageStatus = RecruitmentPage.status(); if (pageStatus.blocked) { sendResponse({ ok: false, state: pageStatus.state, error: pageStatus.error }); return; }
       var detail = isDetailPage() ? extractDetail() : null;
       if (detail) sendJob(detail);
-      sendResponse(detail ? { ok: true, job: detail } : { ok: false, error: '当前页未识别到完整 JD' }); return;
+      sendResponse(detail ? { ok: true, job: detail } : detailFailure()); return;
     }
     if (message.type === 'NEXT_SEARCH_PAGE') {
       if (!scanningEnabled || !filtersReady || isLoginPage()) { sendResponse({ ok: false, error: '采集已暂停、筛选未确认或需要登录' }); return; }

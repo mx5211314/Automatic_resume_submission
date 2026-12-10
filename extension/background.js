@@ -12,14 +12,17 @@ var pendingSearchRuns = 0;
 var activeSearchRuns = [];
 var pendingStateWrites = 0;
 var captureRollbackErrors = {};
+var searchTabs = {};
+var advancingSearch = false;
 
 if (chrome.storage.session) {
   searchStateReady = new Promise(function (resolve) {
-    chrome.storage.session.get({ resumeBuddySearches: [], resumeBuddyBlockedTabs: [] }, function (data) {
+    chrome.storage.session.get({ resumeBuddySearches: [], resumeBuddyBlockedTabs: [], resumeBuddySearchTabs: {} }, function (data) {
       recentSearches = Array.isArray(data.resumeBuddySearches) ? data.resumeBuddySearches.filter(function (item) {
         return item && item.id && (item.platform === 'boss' || item.platform === 'zhaopin') && Date.now() - item.createdAt < 4 * 60 * 60 * 1000;
       }) : [];
       blockedTabIds = Array.isArray(data.resumeBuddyBlockedTabs) ? data.resumeBuddyBlockedTabs.filter(function (id) { return Number.isInteger(id); }) : [];
+      searchTabs = data.resumeBuddySearchTabs || {};
       resolve();
     });
   });
@@ -36,11 +39,11 @@ function isCaptureBlocked(tabId) {
 }
 
 function hasStoppedSearch(tabId) {
-  return Number.isInteger(tabId) && recentSearches.some(function (item) { return item.tabId === tabId && item.status === 'stopped'; });
+  return Number.isInteger(tabId) && !activeSearches().some(function (item) { return item.tabId === tabId; }) && recentSearches.some(function (item) { return item.tabId === tabId && item.status === 'stopped'; });
 }
 
 function activeSearches() {
-  return recentSearches.filter(function (item) { return item.status !== 'stopped' && item.status !== 'failed' && Date.now() - item.createdAt < 4 * 60 * 60 * 1000; });
+  return recentSearches.filter(function (item) { return !['stopped', 'failed', 'complete'].includes(item.status) && Date.now() - item.createdAt < 4 * 60 * 60 * 1000; });
 }
 
 function notifySearches(note) {
@@ -56,7 +59,7 @@ function stopTabCapture(tabId) {
 function saveSearchState(callback) {
   if (!chrome.storage.session) { if (callback) callback(); return; }
   pendingStateWrites += 1;
-  chrome.storage.session.set({ resumeBuddySearches: recentSearches, resumeBuddyBlockedTabs: blockedTabIds }, function () {
+  chrome.storage.session.set({ resumeBuddySearches: recentSearches, resumeBuddyBlockedTabs: blockedTabIds, resumeBuddySearchTabs: searchTabs }, function () {
     var error = chrome.runtime.lastError || null;
     pendingStateWrites = Math.max(0, pendingStateWrites - 1);
     if (callback) callback(error);
@@ -65,12 +68,12 @@ function saveSearchState(callback) {
 }
 
 function waitForSaveDrain(callback) {
-  if (!saving && !saveQueue.length && pendingTabCreations === 0 && pendingSearchRuns === 0 && pendingStateWrites === 0) { callback(); return; }
+  if (!saving && !saveQueue.length && pendingTabCreations === 0 && pendingSearchRuns === 0 && pendingStateWrites === 0 && !advancingSearch) { callback(); return; }
   stopWaiters.push(callback);
 }
 
 function finishStopWaiters() {
-  if (saving || saveQueue.length || pendingTabCreations > 0 || pendingSearchRuns > 0 || pendingStateWrites > 0 || !stopWaiters.length) return;
+  if (saving || saveQueue.length || pendingTabCreations > 0 || pendingSearchRuns > 0 || pendingStateWrites > 0 || advancingSearch || !stopWaiters.length) return;
   var waiters = stopWaiters.splice(0);
   waiters.forEach(function (callback) { callback(); });
 }
@@ -97,7 +100,7 @@ if (chrome.tabs.onUpdated) {
     if (changeInfo.status === 'complete' && isCaptureBlocked(tabId)) {
       chrome.tabs.sendMessage(tabId, { type: 'STOP_VISIBLE_JOB_SCAN' }, function () { void chrome.runtime.lastError; });
     } else if (changeInfo.status === 'complete') {
-      var task = recentSearches.find(function (item) { return item.tabId === tabId && item.status !== 'stopped'; });
+      var task = activeSearches().find(function (item) { return item.tabId === tabId && item.status !== 'queued'; });
       if (task && Object.values(task.filters || {}).some(Boolean)) chrome.tabs.sendMessage(tabId, { type: 'APPLY_NATIVE_FILTERS', filters: task.filters }, function () { void chrome.runtime.lastError; });
     }
   });
@@ -106,7 +109,8 @@ if (chrome.tabs.onUpdated) {
 if (chrome.tabs.onRemoved) {
   chrome.tabs.onRemoved.addListener(function (tabId) {
     blockedTabIds = blockedTabIds.filter(function (id) { return id !== tabId; });
-    recentSearches = recentSearches.filter(function (item) { return item.tabId !== tabId; });
+    recentSearches.forEach(function (item) { if (item.tabId === tabId) { item.tabId = null; item.status = 'stopped'; item.stoppedAt = Date.now(); } });
+    Object.keys(searchTabs).forEach(function (platform) { if (searchTabs[platform] === tabId) delete searchTabs[platform]; });
     saveSearchState();
     notifySearches();
   });
@@ -273,7 +277,7 @@ function prepareSearchRun(platform, keywords, city, filters) {
     return {
       id: Date.now().toString(36) + Math.random().toString(36).slice(2, 7),
       platform: platform, keyword: keyword, city: city, tabId: null, createdAt: Date.now(),
-      status: 'opening', attempts: 0, lastAttemptAt: 0, capturedCount: 0,
+      status: 'queued', attempts: 0, lastAttemptAt: 0, capturedCount: 0,
       filters: filters || {},
       destination: searchUrl(platform, keyword, city)
     };
@@ -281,6 +285,26 @@ function prepareSearchRun(platform, keywords, city, filters) {
   activeSearchRuns.push(run);
   pendingSearchRuns += 1;
   return run;
+}
+function openSearchTask(task, callback) {
+  pendingTabCreations += 1;
+  var finish = function (tab) {
+    pendingTabCreations = Math.max(0, pendingTabCreations - 1);
+    var error = chrome.runtime.lastError;
+    if (!tab || error) { if (task.status !== 'stopped') task.status = 'failed'; callback(error || new Error('无法打开搜索页')); finishStopWaiters(); return; }
+    task.tabId = tab.id; searchTabs[task.platform] = tab.id; task.openedAt = Date.now();
+    if (task.status === 'stopped') stopTabCapture(tab.id);
+    else { task.status = 'opening'; blockedTabIds = blockedTabIds.filter(function (id) { return id !== tab.id; }); }
+    saveSearches(function (stateError) { callback(stateError, tab); });
+    finishStopWaiters();
+  };
+  chrome.tabs.query({}, function (tabs) {
+    var owned = (tabs || []).find(function (tab) { try { return tab.id === searchTabs[task.platform] && RecruitmentPlatforms.fromHost(new URL(tab.pendingUrl || tab.url).hostname) === task.platform; } catch (_) { return false; } });
+    if (task.status === 'stopped') { pendingTabCreations = Math.max(0, pendingTabCreations - 1); callback(null); finishStopWaiters(); return; }
+    task.status = 'opening';
+    if (owned) chrome.tabs.update(owned.id, { url: task.destination }, finish);
+    else chrome.tabs.create({ url: task.destination, active: false }, finish);
+  });
 }
 
 function createSearchTabs(platform, run, callback) {
@@ -312,13 +336,10 @@ function createSearchTabs(platform, run, callback) {
     });
   }
   function openNext() {
-    if (run.cancelled || cursor >= tasks.length) { finish(); return; }
+    if (run.cancelled || started > 0 || cursor >= tasks.length) { finish(); return; }
     var task = tasks[cursor++];
     if (task.status === 'stopped') { openNext(); return; }
-    pendingTabCreations += 1;
-    chrome.tabs.create({ url: task.destination, active: started === 0 }, function (tab) {
-      pendingTabCreations = Math.max(0, pendingTabCreations - 1);
-      var error = chrome.runtime.lastError;
+    openSearchTask(task, function (error, tab) {
       if (error || !tab) {
         failures.push('“' + task.keyword + '”：' + (error && error.message || '无法打开页面'));
         if (task.status !== 'stopped') {
@@ -328,9 +349,6 @@ function createSearchTabs(platform, run, callback) {
         saveSearches();
       } else {
         started += 1;
-        task.tabId = tab.id;
-        if (task.status === 'stopped') stopTabCapture(tab.id);
-        else blockedTabIds = blockedTabIds.filter(function (blockedId) { return blockedId !== tab.id; });
         saveSearches();
       }
       openNext();
@@ -348,6 +366,18 @@ function createSearchTabs(platform, run, callback) {
     openNext();
   });
 }
+function advanceSearchTask(message, sendResponse) {
+  if (advancingSearch) { sendResponse({ ok: false, error: '搜索页正在切换，请稍后继续' }); return; }
+  advancingSearch = true;
+  var current = activeSearches().find(function (item) { return item.platform === message.platform && item.status !== 'queued' && (!message.id || item.id === message.id); });
+  var next = activeSearches().find(function (item) { return item.platform === message.platform && item.status === 'queued'; });
+  function finish(error) { saveSearches(function (stateError) { advancingSearch = false; var problem = error || stateError, advanced = !!next && !problem && next.status !== 'stopped'; sendResponse({ ok: !problem, advanced: advanced, searches: activeSearches(), error: problem ? problem.message : '' }); notifySearches(advanced ? '已在后台复用搜索页，继续“' + next.keyword + ' · ' + next.city + '”' : '当前搜索组已结束'); finishStopWaiters(); }); }
+  function openNext() { if (current && current.status !== 'stopped') { current.status = 'complete'; current.tabId = null; } if (next && next.status !== 'stopped') openSearchTask(next, finish); else finish(); }
+  if (current && Number.isInteger(current.tabId)) {
+    chrome.tabs.sendMessage(current.tabId, { type: 'STOP_VISIBLE_JOB_SCAN' }, function () { void chrome.runtime.lastError; });
+    openNext();
+  } else openNext();
+}
 
 function handleMessage(message, sender, sendResponse) {
   if (!message || typeof message.type !== 'string') return;
@@ -358,7 +388,7 @@ function handleMessage(message, sender, sendResponse) {
   }
   if (message.type === 'GET_PAGE_TASK') {
     searchStateReady.then(function () {
-      var task = recentSearches.find(function (item) { return sender.tab && item.tabId === sender.tab.id && item.status !== 'stopped'; });
+      var task = activeSearches().find(function (item) { return sender.tab && item.tabId === sender.tab.id && item.status !== 'queued'; });
       sendResponse({ ok: true, blocked: isCaptureBlocked(sender.tab && sender.tab.id), task: task || null });
     });
     return true;
@@ -370,6 +400,7 @@ function handleMessage(message, sender, sendResponse) {
       chrome.tabs.sendMessage(task.tabId, { type: 'NEXT_SEARCH_PAGE' }, function (value) { sendResponse(chrome.runtime.lastError || !value ? { ok: false, error: '搜索页未响应' } : value); });
     }); return true;
   }
+  if (message.type === 'ADVANCE_SEARCH_TASK') { searchStateReady.then(function () { advanceSearchTask(message, sendResponse); }); return true; }
   if (message.type === 'GET_PLATFORM_FILTERS' || message.type === 'APPLY_PLATFORM_FILTERS') {
     searchStateReady.then(function () {
       var platformId = message.platform === 'zhaopin' ? 'zhaopin' : 'boss';
@@ -472,18 +503,21 @@ function handleMessage(message, sender, sendResponse) {
     });
     var run = prepareSearchRun(platform, keywords, city, filters);
     searchStateReady.then(function () {
+      var existing = activeSearches().find(function (item) { return item.platform === platform; });
+      var otherRun = activeSearchRuns.slice(0, activeSearchRuns.indexOf(run)).find(function (item) { return !item.cancelled && item.tasks[0] && item.tasks[0].platform === platform; });
+      if (existing || otherRun) { run.cancelled = true; run.finished = true; activeSearchRuns = activeSearchRuns.filter(function (item) { return item !== run; }); pendingSearchRuns = Math.max(0, pendingSearchRuns - 1); sendResponse({ ok: true, existing: true, started: 0, requested: 0, searches: activeSearches(), note: '此平台已有搜索任务，正在复用后台搜索页；如需改条件，请先停止跟踪再启动。' }); finishStopWaiters(); return; }
       createSearchTabs(platform, run, function (result) {
         if (result.ok && !result.cancelled) {
-          notifySearches('搜索页已打开。职位卡片加载后会同步；登录、筛选、翻页和投递仍由你控制。');
+          notifySearches('已在后台打开一个搜索页，其他岗位和城市条件依次执行。');
         }
         if (result.cancelled) {
           result.note = '搜索已停止；已保存的职位仍保留。';
         } else if (!result.ok) {
           result.error = result.error || '无法打开招聘平台页面';
         } else if (platform === 'zhaopin') {
-          result.note = '已打开 ' + result.started + ' 个智联招聘搜索页。职位加载后会同步到列表；登录、筛选和翻页由你控制。';
+          result.note = '已在后台打开智联搜索页，共 ' + result.requested + ' 组条件依次执行，复用同一搜索页。';
         } else {
-          result.note = '已打开 ' + result.started + ' 个 BOSS 职位搜索页。职位卡片加载后会同步到列表；登录、筛选、翻页和投递由你控制。';
+          result.note = '已在后台打开 BOSS 搜索页，共 ' + result.requested + ' 组条件依次执行，复用同一搜索页。';
         }
         if (result.cityNote) result.note += ' ' + result.cityNote;
         if (result.warning) result.note += ' 有部分搜索页未能打开。';

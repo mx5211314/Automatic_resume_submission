@@ -7,8 +7,8 @@
   var conversationContext = null;
   function pageJobKey() { if (conversationContext && conversationContext.url === location.href) { var selected = document.querySelector('[data-conversation-job-key]'); if (selected && selected.getAttribute('data-conversation-job-key') !== conversationContext.jobKey) return ''; return conversationContext.jobKey; } return JobWorkflow.jobKey(location.href); }
   function text(node) { return (node.innerText || node.textContent || '').replace(/\s+/g, ' ').trim(); }
-  function visible(node) { return !!(node && node.getClientRects().length && getComputedStyle(node).visibility !== 'hidden'); }
-  function blocked() { return /login|passport|captcha|security/i.test(location.pathname) || !!document.querySelector('input[type=password]'); }
+  function visible(node) { return RecruitmentPage.visible(node); }
+  function blocked() { return RecruitmentPage.status().blocked; }
   function nativeGroups(includeHidden) {
     var result = {};
     Object.keys(labels).forEach(function (key) {
@@ -68,7 +68,7 @@
   async function preparePage(message) {
     if (busy) return { ok: false, error: '当前页面正在处理' };
     if (message.jobKey !== pageJobKey()) return { ok: false, error: '当前页面与任务岗位不一致' };
-    if (blocked()) return { ok: false, state: 'login', error: '请完成一次平台登录或验证，任务已保存' };
+    if (blocked()) { var blockedPage = RecruitmentPage.status(); return { ok: false, state: blockedPage.state, error: blockedPage.error }; }
     if (platform === 'boss' && !editorNode()) {
       var entry = conversationLink(); if (entry && entry.url) return { ok: true, conversationUrl: entry.url };
       if (entry) { entry.node.click(); for (var chatWait = 0; chatWait < 20; chatWait++) { await new Promise(function (resolve) { setTimeout(resolve, 200); }); if (editorNode() && pageJobKey() === message.jobKey) break; } }
@@ -94,12 +94,13 @@
   }
   function bindingSelected(binding) { var value = selectedResumeName(); return !!(binding && binding.filename && value === binding.filename); }
   function state() {
-    if (blocked()) return { ok: false, state: 'login', note: '请先完成平台登录' };
+    if (blocked()) { var blockedPage = RecruitmentPage.status(); return { ok: false, state: blockedPage.state, error: blockedPage.error, note: blockedPage.error }; }
     var canApply = platform === 'zhaopin' && controls(/^(立即投递|申请职位|投递简历)$/).length === 1;
     var editor = editorNode();
     var resume = controls(/^(发送简历|发送附件简历)$/);
     var imageInput = Array.from(document.querySelectorAll('input[type=file]')).some(function (node) { return /image|png|jpg|jpeg/i.test(node.accept); });
-    return { ok: true, platform: platform, state: canApply ? 'can-apply' : (editor ? 'chat-ready' : 'manual'), canApply: canApply, canGreet: !!editor, canSendResume: resume.length === 1, canAttachImage: imageInput, canUploadResume: !!fileInput('resume'), selectedResume: selectedResumeName(), note: canApply ? '已识别申请入口；提交前需绑定并核对定制简历' : (editor ? '已识别沟通输入框，可填入本岗位问候语' : RecruitmentPlatforms.all[platform].workflow) };
+    var upload = fileInput('resume');
+    return { ok: true, platform: platform, state: canApply ? 'can-apply' : (editor ? 'chat-ready' : 'manual'), canApply: canApply, canGreet: !!editor, canSendResume: resume.length === 1, canAttachImage: imageInput, canUploadResume: !!upload, acceptsPdf: !!upload && /pdf/i.test(upload.accept), acceptsDocx: !!upload && /docx|officedocument/i.test(upload.accept), selectedResume: selectedResumeName(), note: canApply ? '已识别申请入口；提交前需绑定并核对定制简历' : (editor ? '已识别沟通输入框，可填入本岗位问候语' : RecruitmentPlatforms.all[platform].workflow) };
   }
   async function action(message) {
     if (busy) return { ok: false, error: '当前页面操作尚未完成' };
@@ -114,6 +115,7 @@
         if (!input || !file || !file.base64 || file.base64.length > 18000000) return { ok: false, error: '没有唯一可确认的文件入口，或文件无效，请在平台选择本岗位定制文件' };
         if (!isImage && platform === 'boss' && !status.canSendResume) return { ok: false, error: '当前沟通尚无附件简历权限，请等待平台开放入口' };
         if (!message.binding || (!isImage && file.name !== message.binding.filename)) return { ok: false, error: '文件与绑定简历版本不一致' };
+        if (!isImage && !input.accept.split(',').some(function (accept) { accept = accept.trim().toLowerCase(); return accept === file.type.toLowerCase() || accept.startsWith('.') && file.name.toLowerCase().endsWith(accept); })) return { ok: false, error: '平台文件入口不支持此简历格式，请选择页面支持的 PDF 或 DOCX' };
         var bytes = Uint8Array.from(atob(file.base64), function (char) { return char.charCodeAt(0); }), beforeFiles = new Set(outgoing());
         var transfer = new DataTransfer(); transfer.items.add(new File([bytes], file.name, { type: file.type })); input.files = transfer.files; attempted = true; input.dispatchEvent(new Event('change', { bubbles: true }));
         for (var uploadWait = 0; uploadWait < 16; uploadWait++) {
@@ -131,16 +133,17 @@
         for (var resumeWait = 0; resumeWait < 12; resumeWait++) { await new Promise(function (resolve) { setTimeout(resolve, 250); }); if (newFileMessage(previousFiles, message.binding.filename)) return { ok: true, state: 'resume-sent', note: '已确认新增本岗位定制附件消息', bindingVerified: true }; }
         return { ok: true, state: 'needs-confirmation', attempted: true, note: '已触发附件发送，尚未确认新增附件消息；请在平台核对' };
       }
-      if (message.action === 'send-greeting') {
+      if (message.action === 'send-greeting' || message.action === 'send-text-resume') {
+        var isTextResume = message.action === 'send-text-resume', messageText = isTextResume ? message.textResume : message.greeting;
         var chat = editorNode(), buttons = controls(/^(发送|发送消息)$/);
-        if (platform !== 'boss' || !chat || buttons.length !== 1 || !message.greeting) return { ok: false, error: '无法确认本岗位的唯一消息发送入口' };
+        if (platform !== 'boss' || !chat || buttons.length !== 1 || !messageText) return { ok: false, error: '无法确认本岗位的唯一消息发送入口' };
         var oldText = (chat.value || chat.innerText || '').trim();
-        if (oldText && oldText !== message.greeting) return { ok: false, error: '输入框已有其他内容，未覆盖或发送' };
-        if (chat.tagName === 'TEXTAREA') Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set.call(chat, message.greeting); else chat.textContent = message.greeting;
+        if (oldText && oldText !== messageText) return { ok: false, error: '输入框已有其他内容，未覆盖或发送' };
+        if (chat.tagName === 'TEXTAREA') Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set.call(chat, messageText); else chat.textContent = messageText;
         chat.dispatchEvent(new Event('input', { bubbles: true }));
         var oldBubbles = new Set(outgoing());
         attempted = true; buttons[0].click();
-        for (var sendWait = 0; sendWait < 12; sendWait++) { await new Promise(function (resolve) { setTimeout(resolve, 250); }); var sent = outgoing().some(function (node) { return !oldBubbles.has(node) && visible(node) && text(node) === message.greeting; }); if (sent) return { ok: true, state: 'greeting-sent', note: '已确认新增本岗位问候消息；附件简历尚未发送' }; }
+        for (var sendWait = 0; sendWait < 12; sendWait++) { await new Promise(function (resolve) { setTimeout(resolve, 250); }); var sent = outgoing().some(function (node) { return !oldBubbles.has(node) && visible(node) && !/发送失败|发送中/.test(text(node)) && text(node) === messageText.replace(/\s+/g, ' ').trim(); }); if (sent) return { ok: true, state: isTextResume ? 'text-resume-sent' : 'greeting-sent', note: isTextResume ? '已确认新增本岗位简短文字简历消息；附件单独记录' : '已确认新增本岗位问候消息；附件简历尚未发送' }; }
         return { ok: true, state: 'needs-confirmation', note: '已触发发送，未确认新增消息；请核对聊天，未自动重试' };
       }
       if (message.action === 'fill-greeting') {

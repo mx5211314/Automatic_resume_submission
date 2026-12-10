@@ -132,3 +132,26 @@ test('BOSS 问候已发送后可发附件，附件成功后阻止重复上传与
   assert.equal((await h.call({ ...apply('a'), action: 'send-resume' })).state, 'resume-sent');
   assert.equal((await harness(h.state).call({ ...apply('a'), action: 'upload-resume' })).ok, false);
 });
+
+test('相近岗位名可匹配，技术语言与软硬件方向仍须对应', () => {
+  for (const [actual,wanted] of [['测试工程师','软件测试'],['软件测试工程师','测试开发'],['Java 服务端开发','Java 后端工程师'],['SRE 工程师','运维工程师']]) assert.equal(flow.evaluate({...job('a'),title:actual},{titles:wanted}).eligible,true);
+  for (const [actual,wanted] of [['JavaScript 前端开发','Java 后端工程师'],['Python 后端开发','Java 后端工程师'],['硬件测试工程师','软件测试'],['测试工程师','前端开发']]) assert.equal(flow.evaluate({...job('a'),title:actual},{titles:wanted}).eligible,false);
+});
+
+test('简短文字从当前定制稿截取，限制长度并保留原稿事实', () => {
+  const content='候选人\n软件测试工程师\n使用 Postman 进行接口测试，编写测试用例并跟踪缺陷。';
+  assert.equal(exporter.textResume(content),content);
+  const text=exporter.textResume('候选人\n'+ '真实项目经历。'.repeat(200));
+  assert.ok(text.length<=800); assert.ok(text.startsWith('候选人\n')); assert.ok(text.endsWith('…'));
+});
+
+test('文字简历单独持久化，刷新不重复发送且后续仍可发附件', async () => {
+  const h=harness({},(message,cb)=>cb({ok:true,state:message.action==='send-text-resume'?'text-resume-sent':'resume-sent'}));
+  const text='测试工程师\n使用 Postman 执行接口测试。';
+  assert.equal((await h.call({...apply('a'),action:'send-text-resume',textResume:text})).state,'text-resume-sent');
+  assert.equal(h.messages[0].textResume,text);
+  const restored=harness(h.state);
+  assert.equal((await restored.call({...apply('a'),action:'send-text-resume',textResume:text})).ok,false);
+  assert.equal(restored.messages.length,0);
+  assert.equal((await h.call({...apply('a'),action:'send-resume'})).state,'resume-sent');
+});

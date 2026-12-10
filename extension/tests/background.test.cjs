@@ -13,7 +13,8 @@ const job = number => ({ title: 'Java 工程师', url: 'https://www.zhipin.com/j
 
 function harness(options = {}) {
   const state = options.state || { session: {}, local: { jobs: [] } };
-  const created = [], tabMessages = [], broadcasts = [], writes = [];
+  const created = [], updated = [], tabMessages = [], broadcasts = [], writes = [];
+  const tabState = state.tabs || (state.tabs = []);
   const heldReads = [], heldLocalSets = [], heldStateSets = [];
   let listener, nextId = 70;
   const chrome = {
@@ -58,9 +59,11 @@ function harness(options = {}) {
         const tab = { id: nextId++, values, cb };
         created.push(tab);
         if (!options.holdTabs) queueMicrotask(() => tab.complete());
-        tab.complete = () => cb({ id: tab.id, url: values.url });
+        tab.complete = () => { const saved = { id: tab.id, url: values.url }; tabState.push(saved); cb(saved); };
         tab.fail = () => { chrome.runtime.lastError = { message: '测试标签页创建失败' }; cb(); chrome.runtime.lastError = undefined; };
       },
+      query(filter, cb) { queueMicrotask(() => cb(clone(tabState))); },
+      update(id, values, cb) { const tab = tabState.find(tab => tab.id === id); updated.push({ id, values }); queueMicrotask(() => { if (tab) Object.assign(tab, values); cb(tab); }); },
       sendMessage(id, message, cb) { tabMessages.push({ id, message }); if (cb) queueMicrotask(cb); },
       onUpdated: { addListener(fn) { options.onUpdated = fn; } },
       onRemoved: { addListener(fn) { options.onRemoved = fn; } }
@@ -70,7 +73,7 @@ function harness(options = {}) {
   sandbox.importScripts = function () { sandbox.RecruitmentPlatforms = require('../platforms.js'); };
   vm.runInNewContext(source, sandbox);
   return {
-    state, created, tabMessages, broadcasts, writes, heldReads, heldLocalSets, heldStateSets,
+    state, created, updated, tabMessages, broadcasts, writes, heldReads, heldLocalSets, heldStateSets,
     call(message, from = {}) {
       return new Promise(resolve => {
         const keep = listener(message, from, resolve);
@@ -83,7 +86,7 @@ function harness(options = {}) {
 test('正常多关键词搜索、采集及停止后拒绝写入', async () => {
   const h = harness();
   const start = await h.call({ type: 'START_JOB_SEARCH', keyword: 'Java,设计,Java', city: '上海' });
-  assert.equal(start.started, 2);
+  assert.equal(start.started, 1); assert.equal(start.requested, 2);
   assert.equal(new URL(h.created[0].values.url).searchParams.get('city'), '101020100');
   const tabId = start.searches[0].tabId;
   assert.equal((await h.call({ type: 'JOB_DETECTED', job: job(1) }, sender(tabId))).ok, true);
@@ -93,19 +96,26 @@ test('正常多关键词搜索、采集及停止后拒绝写入', async () => {
 });
 test('多个意向城市分别建立搜索任务，不只搜索第一个城市', async () => {
   const h=harness(); const result=await h.call({type:'START_JOB_SEARCH',keyword:'测试,开发',city:'上海,杭州'});
-  assert.equal(result.started,4); assert.deepEqual(Array.from(new Set(result.searches.map(item=>item.city))).sort(),['上海','杭州']);
-  assert.ok(h.created.some(item=>new URL(item.values.url).searchParams.get('city')==='101210100'));
+  assert.equal(result.started,1); assert.equal(result.requested,4); assert.deepEqual(Array.from(new Set(result.searches.map(item=>item.city))).sort(),['上海','杭州']);
+  assert.equal(result.searches.filter(item=>item.status==='queued').length,3);
+  const tabId=result.searches[0].tabId;
+  const second=await h.call({type:'ADVANCE_SEARCH_TASK',platform:'boss',id:result.searches[0].id});
+  assert.equal(second.advanced,true); assert.equal(h.created.length,1); assert.equal(h.updated[0].id,tabId);
+  assert.equal(new URL(h.updated[0].values.url).searchParams.get('city'),'101210100');
+  for(let i=0;i<3;i++) await h.call({type:'ADVANCE_SEARCH_TASK',platform:'boss'});
+  assert.equal((await h.call({type:'GET_RECENT_SEARCH'})).searches.length,0);
 });
 
 test('多选筛选值跟随每个城市任务保存，后台重建后仍为数组', async () => {
   const h = harness();
   const result = await h.call({ type: 'START_JOB_SEARCH', keyword: '测试', city: '上海，杭州', filters: { education: ['大专', '本科', '本科', 42], experience: ['在校/应届', '1-3年'] } });
-  assert.equal(result.started, 2);
+  assert.equal(result.started, 1); assert.equal(result.requested, 2);
   const restarted = harness({ state: h.state });
-  for (const search of result.searches) {
+  for (const search of result.searches.filter(item=>Number.isInteger(item.tabId))) {
     const page = await restarted.call({ type: 'GET_PAGE_TASK' }, { tab: { id: search.tabId } });
     assert.deepEqual(clone(page.task.filters), { education: ['大专', '本科'], experience: ['在校/应届', '1-3年'] });
   }
+  assert.deepEqual(clone(h.state.session.resumeBuddySearches[1].filters), { education: ['大专', '本科'], experience: ['在校/应届', '1-3年'] });
 });
 
 test('首个标签页尚未创建时立即停止', async () => {
@@ -135,7 +145,7 @@ test('第一张标签页创建中停止，不再创建后续页面', async () =>
   assert.ok(h.state.session.resumeBuddyBlockedTabs.includes(h.created[0].id));
 });
 
-test('只停止指定关键词，其余关键词继续创建', async () => {
+test('只停止排队关键词，其余条件继续复用同一搜索页', async () => {
   const h = harness({ holdTabs: true });
   const start = h.call({ type: 'START_JOB_SEARCH', keyword: 'Java,设计,测试' });
   await flush();
@@ -144,12 +154,12 @@ test('只停止指定关键词，其余关键词继续创建', async () => {
   await flush();
   h.created[0].complete();
   await flush();
-  assert.equal(h.created.length, 2);
-  assert.equal(new URL(h.created[1].values.url).searchParams.get('query'), '测试');
-  h.created[1].complete();
   const [a, b] = await Promise.all([start, stop]);
   assert.equal(a.searches.length, 2);
   assert.equal(b.removed, 1);
+  const next = await h.call({ type: 'ADVANCE_SEARCH_TASK', platform: 'boss' });
+  assert.equal(next.advanced,true); assert.equal(h.created.length,1);
+  assert.equal(new URL(h.updated[0].values.url).searchParams.get('query'),'测试');
 });
 
 test('停止等待在途写入回滚，取消排队采集', async () => {
@@ -200,8 +210,9 @@ test('后台重启时先恢复停止状态，再处理迟到采集', async () =>
 });
 
 test('停止等待会话状态保存完成，确保最终停止状态已经持久化', async () => {
-  const h = harness({ holdStateSet: true });
+  const options = {}; const h = harness(options);
   const start = await h.call({ type: 'START_JOB_SEARCH', keyword: 'Java' });
+  options.holdStateSet = true;
   let finished = false;
   const stop = h.call({ type: 'STOP_JOB_SEARCH' }).then(result => { finished = true; return result; });
   await flush();
@@ -267,15 +278,17 @@ test('创建失败的关键词不再显示为跟踪中', async () => {
   assert.equal(result.searches[0].keyword, '设计');
 });
 
-test('新批次返回所有仍在跟踪的页面，停止后可重新启动', async () => {
+test('重复启动保持已有搜索条件，停止后复用同一标签页重新启动', async () => {
   const h = harness();
   await h.call({ type: 'START_JOB_SEARCH', keyword: 'Java' });
   const second = await h.call({ type: 'START_JOB_SEARCH', keyword: '设计' });
-  assert.equal(second.searches.length, 2);
+  assert.equal(second.searches.length, 1); assert.equal(second.existing,true); assert.equal(h.created.length,1);
   await h.call({ type: 'STOP_JOB_SEARCH' });
   const third = await h.call({ type: 'START_JOB_SEARCH', keyword: '测试' });
   assert.equal(third.searches.length, 1);
   assert.equal(third.searches[0].keyword, '测试');
+  assert.equal(h.created.length,1); assert.equal(h.updated.length,1);
+  assert.equal((await h.call({type:'JOB_DETECTED',job:job('restart')},sender(third.searches[0].tabId))).ok,true);
 });
 
 test('平台筛选条件存入任务，重启后仍保持本平台值', async () => {

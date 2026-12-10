@@ -11,7 +11,7 @@
   "side_panel": { "default_path": "sidepanel.html" },
   "content_scripts": [{
     "matches": ["https://*.zhipin.com/*", "https://*.bosszhipin.com/*", "https://*.zhaopin.com/*"],
-    "js": ["platforms.js", "workflow.js", "content.js", "page-adapter.js"],
+    "js": ["platforms.js", "workflow.js", "page-status.js", "content.js", "page-adapter.js"],
     "run_at": "document_idle"
   }]
 }

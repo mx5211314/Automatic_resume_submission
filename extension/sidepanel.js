@@ -22,7 +22,7 @@ function showSearchStatus(message, searches) {
   if (message) $('#searchStatus').textContent = message;
   if (searches) {
     renderSearches(searches);
-    if (searches.length) $('#searchStatus').textContent += '（跟踪中 ' + searches.length + ' 个搜索页）';
+    if (searches.length) $('#searchStatus').textContent += '（' + searches.length + ' 组搜索条件依次处理）';
   }
 }
 function splitList(value) { return value.split(/[,，;；、\n]+/).map(function (s) { return s.trim().toLowerCase(); }).filter(Boolean); }
@@ -47,7 +47,7 @@ function getMatches(job, resume) {
   var saved = profile();
   var titleTerms = splitList(saved.titles);
   var cityTerms = splitList(saved.cities);
-  var titleHit = titleTerms.length ? titleTerms.some(function (x) { return containsTerm(job.title || '', x); }) : null;
+  var titleHit = titleTerms.length ? titleTerms.some(function (x) { return JobWorkflow.titleMatches(job.title || '', x); }) : null;
   var cityHit = cityTerms.length ? cityTerms.some(function (x) { return (job.location || '').toLowerCase().indexOf(x) >= 0; }) : null;
   return { matched: matched, missing: missing, score: score, jd: jd, titleHit: titleHit, cityHit: cityHit };
 }

@@ -24,6 +24,7 @@ const fixture = count => '<!doctype html><html lang="zh-CN"><meta charset="utf-8
   Array.from({ length: count }, (_, index) => '<li class="job-card-wrapper"><a class="job-name" href="https://www.zhipin.com/job_detail/fixture-' + index + '.html">Java 开发工程师 ' + index + '</a><p class="company-name">本地测试科技公司</p><p class="job-area">上海市</p><p class="salary">20-30K</p><p>Java Spring Boot MySQL Redis</p></li>').join('') + '</ul></body></html>';
 
 async function check(name, fn) {
+  if (process.env.JIANLI_TEST_FILTER && !new RegExp(process.env.JIANLI_TEST_FILTER).test(name)) return;
   await fn();
   results.push({ name, passed: true });
   console.log('PASS ' + name);
@@ -59,11 +60,20 @@ async function chosen(page, id) { return page.locator('#' + id + ' input[type=ch
     globalThis.testHeldCreations = [];
     globalThis.testNavigationQueue = [];
     globalThis.testTabPool = [];
+    globalThis.testTabOperations = [];
+    const nativeUpdate = chrome.tabs.update.bind(chrome.tabs);
+    chrome.tabs.update = (id, options, cb) => {
+      if (!options.url) { nativeUpdate(id, options, cb); return; }
+      testTabOperations.push({ action: 'update', id, ...options });
+      testNavigationQueue.push({ id, url: options.url });
+      chrome.tabs.get(id, cb);
+    };
     chrome.tabs.create = (options, cb) => {
       testCreatedTabs += 1;
       const tab = testTabPool.shift();
       if (!tab) throw new Error('测试标签页尚未准备');
       const complete = () => {
+        testTabOperations.push({ action: 'create', id: tab.id, ...options });
         testNavigationQueue.push({ id: tab.id, url: options.url });
         cb(tab);
       };
@@ -75,6 +85,7 @@ async function chosen(page, id) { return page.locator('#' + id + ' input[type=ch
   const panel = await context.newPage();
   diagnosticPanel = panel;
   const send = message => panel.evaluate(message => new Promise(resolve => chrome.runtime.sendMessage(message, resolve)), message);
+  const scanPage = page => worker.evaluate(url => new Promise(resolve => chrome.tabs.query({}, tabs => chrome.tabs.sendMessage(tabs.find(tab => tab.url === url).id, { type: 'SCAN_JOB_DETAIL' }, resolve))), page.url());
   const current = () => panel.evaluate(() => new Promise(resolve => chrome.storage.local.get({ jobs: [] }, resolve)));
   const pagesByTabId = new Map();
   const prepareSearchTab = async () => {
@@ -583,6 +594,149 @@ async function chosen(page, id) { return page.locator('#' + id + ' input[type=ch
     assert.equal(await detailPage.evaluate(()=>window.applyCount),1,'另一页面暂停也不重复申请');
     await runner.close(); await panel.goto('chrome-extension://'+id+'/sidepanel.html'); await panel.evaluate(()=>JobWorkspace.ready);
     await detailPage.close(); await pausePage.close();
+  });
+
+  await check('隐藏登录表单不误判，完整 JD 可读取，登录、验证和正文缺失分别报告', async () => {
+    const page = await context.newPage();
+    const jd = '负责接口测试、编写测试用例和缺陷跟进，使用 Postman 与 JMeter 验证接口，配合开发定位问题并整理测试结果，参与版本质量检查以及回归测试，及时反馈并复现异常。';
+    await page.route('https://www.zhipin.com/**', route => route.fulfill({ contentType: 'text/html', body: '<meta charset="utf-8"><h1 class="job-title">测试工程师</h1><form class="login-modal" hidden><input type="password"></form><section class="job-detail-body">' + jd + '</section>' }));
+    await page.goto('https://www.zhipin.com/job_detail/status-fixture.html');
+    await page.waitForTimeout(200);
+    assert.equal((await scanPage(page)).job.description, jd);
+    await page.locator('form').evaluate(node => { node.hidden = false; });
+    assert.equal((await scanPage(page)).state, 'login');
+    await page.locator('form').evaluate(node => { node.hidden = true; node.insertAdjacentHTML('afterend', '<div role="dialog">请完成安全验证，拖动滑块</div>'); });
+    assert.equal((await scanPage(page)).state, 'verification');
+    await page.locator('[role=dialog]').evaluate(node => node.remove());
+    await page.locator('section').evaluate(node => { node.textContent = '过短的岗位内容'; });
+    assert.equal((await scanPage(page)).state, 'short-description');
+    await page.locator('section').evaluate(node => node.remove());
+    assert.equal((await scanPage(page)).state, 'missing-container');
+    await page.locator('body').evaluate(node => node.insertAdjacentHTML('beforeend', '<h2>该职位已停止招聘</h2>'));
+    assert.equal((await scanPage(page)).state, 'unavailable');
+    await page.close();
+  });
+
+  await check('本机中文 PDF 导出再导入保留长简历全部原文与分页', async () => {
+    const source = '张三 · 软件测试工程师\n' + Array.from({ length: 85 }, (_, index) => '项目经历 ' + (index + 1) + '：使用 Postman、JMeter 编写接口测试用例，协助开发定位问题并跟踪缺陷。').join('\n') + '\n中文校验：简历、岗位要求、测试开发、服务端。';
+    const result = await panel.evaluate(async source => {
+      const encoded = await ResumeExport.pdf(source);
+      const file = new File([Uint8Array.from(atob(encoded), char => char.charCodeAt(0))], '中文长简历.pdf', { type: 'application/pdf' });
+      const extracted = await ResumeImport.read(file);
+      const normalized = extracted.replace(/\s/g, '');
+      return { missing: source.split('\n').filter(line => !normalized.includes(line.replace(/\s/g, ''))), bytes: file.size, pages: ['1 / 3', '2 / 3', '3 / 3'].every(page => extracted.includes(page)) };
+    }, source);
+    assert.deepEqual(result.missing, []);
+    assert.equal(result.pages, true);
+    assert.ok(result.bytes < 12 * 1024 * 1024);
+  });
+
+  await check('手动上传优先选用定制 PDF，随后申请仍绑定同一份附件', async () => {
+    await send({ type: 'QUEUE_CONTROL', paused: true });
+    await panel.locator('[role=tab][data-platform=zhaopin]').click();
+    const resume = '软件测试工程师\n负责编写测试用例、执行接口测试和跟进缺陷。\n使用 Postman 与 JMeter，配合开发复现问题并整理测试结果。';
+    const greeting = '您好，我有测试用例、接口测试和缺陷跟进的项目经历，希望进一步了解岗位。';
+    await panel.locator('#setup').evaluate(node => { node.open = true; });
+    await panel.locator('#resume').fill(resume);
+    await panel.evaluate(() => JobWorkspace.saveSource());
+    await panel.locator('.model-setup').evaluate(node => { node.open = true; });
+    await panel.locator('#modelEndpoint').fill('https://model.fixture.test/v1/chat/completions');
+    await panel.locator('#modelName').fill('fixture-model');
+    await panel.locator('#allowModel').check();
+    await panel.evaluate(() => { chrome.permissions.contains = (request, cb) => cb(true); chrome.permissions.request = (request, cb) => cb(true); });
+    await context.addInitScript(() => { if (location.protocol === 'chrome-extension:') { chrome.permissions.contains = (request, cb) => cb(true); chrome.permissions.request = (request, cb) => cb(true); } });
+    await panel.unroute('https://model.fixture.test/**');
+    await panel.route('https://model.fixture.test/**', route => route.fulfill({ contentType: 'application/json', body: JSON.stringify({ choices: [{ message: { content: JSON.stringify({ resume, greeting, changes: ['整理原稿已有经历'], gaps: [] }) } }] }) }));
+    const url = 'https://jobs.zhaopin.com/jobdetail/pdf-manual-fixture';
+    const page = await context.newPage();
+    await page.route(url, route => route.fulfill({ contentType: 'text/html', body: '<meta charset="utf-8"><h1 class="job-title">软件测试工程师</h1><div class="company-name">PDF 验证公司</div><section class="job-description">负责接口测试、编写测试用例和缺陷跟进，使用 Postman 与 JMeter，配合开发复现问题、定位异常并整理测试结果，参与回归测试和版本质量验证。</section><input type="file" accept=".pdf,.docx" onchange="document.querySelector(\'[data-resume-selected]\').textContent=this.files[0].name"><div data-resume-selected>旧简历.docx</div><div role="alert"></div><button onclick="window.applyCount=(window.applyCount||0)+1;document.querySelector(\'[role=alert]\').textContent=\'投递成功\'">立即投递</button>' }));
+    await page.goto(url);
+    await panel.waitForFunction(url => cachedJobs.some(job => job.url === url), url);
+    const jobId = await panel.evaluate(url => cachedJobs.find(job => job.url === url).id, url);
+    await panel.locator('#filterBy').selectOption('all');
+    await panel.locator('#jobs .job[data-id="' + jobId + '"]').click();
+    await panel.evaluate(url => JobWorkspace.generate(cachedJobs.find(job => job.url === url)), url);
+    await panel.locator('#uploadTailored').click();
+    await panel.waitForFunction(() => document.querySelector('#deliveryStatus').textContent.includes('页面已选中定制简历'), null, { timeout: 20000 });
+    const uploaded = await page.locator('input[type=file]').evaluate(async node => ({ name: node.files[0].name, type: node.files[0].type, magic: await node.files[0].slice(0, 5).text() }));
+    assert.match(uploaded.name, /\.pdf$/); assert.equal(uploaded.type, 'application/pdf'); assert.equal(uploaded.magic, '%PDF-');
+    await panel.locator('#checkDelivery').click();
+    await panel.locator('#applyJob').click();
+    await panel.waitForFunction(() => document.querySelector('#deliveryStatus').textContent.includes('成功'), null, { timeout: 20000 });
+    assert.equal(await page.evaluate(() => window.applyCount), 1);
+    const record = (await send({ type: 'GET_DELIVERY_RECORDS' })).records['zhaopin:pdf-manual-fixture'];
+    assert.equal(record.state, 'applied'); assert.equal(record.events.at(-1).binding.filename, uploaded.name);
+    await page.close();
+  });
+
+  await check('两组城市条件连续处理到完成，复用后台页面并按权限发送 PDF 或文字', async () => {
+    await send({ type: 'STOP_JOB_SEARCH' });
+    await send({ type: 'QUEUE_CONTROL', paused: true });
+    // 复用搜索页时同时清理旧场景的页面拦截，让本场景的上下文路由生效。
+    for (const page of pagesByTabId.values()) {
+      if (!page.isClosed()) await page.unroute('https://www.zhipin.com/**');
+    }
+    const resume = '软件测试工程师\n负责编写测试用例、执行接口测试和跟进缺陷。\n使用 Postman 与 JMeter，配合开发复现问题并整理测试结果。';
+    const greeting = '您好，我有测试用例、接口测试和缺陷跟进的项目经历，希望进一步了解岗位。';
+    const jd = '负责接口测试、编写测试用例和缺陷跟进，使用 Postman 与 JMeter 验证接口，配合开发定位问题并整理测试结果，参与回归测试及版本质量检查，及时反馈和复现异常。';
+    const receipts = [];
+    await context.exposeFunction('fixtureReceipt', value => receipts.push(value));
+    await panel.unroute('https://model.fixture.test/**'); await context.unroute('https://model.fixture.test/**');
+    let modelCalls = 0;
+    await context.route('https://model.fixture.test/**', route => { modelCalls++; return route.fulfill({ contentType: 'application/json', headers: { 'Access-Control-Allow-Origin': '*' }, body: JSON.stringify({ choices: [{ message: { content: JSON.stringify({ resume, greeting, changes: ['按当前 JD 整理已有经历'], gaps: [] }) } }] }) }); });
+    const jobs = ['101020100', '101210100'].map((city, index) => ({ key: 'routing-' + city, city: index === 0 ? '上海' : '杭州', pdf: index === 0 }));
+    await context.route('https://www.zhipin.com/**', route => {
+      const url = new URL(route.request().url());
+      if (url.pathname === '/web/geek/jobs') {
+        const job = jobs.find(job => job.key === 'routing-' + url.searchParams.get('city'));
+        return route.fulfill({ contentType: 'text/html', body: '<meta charset="utf-8"><li class="job-card-wrapper"><a class="job-name" href="https://www.zhipin.com/job_detail/' + job.key + '.html">测试工程师</a><div class="company-name">连续处理验证公司</div><div class="job-area">' + job.city + '</div><div class="salary">15-25K</div></li>' });
+      }
+      const job = jobs.find(job => url.pathname.includes(job.key) || url.searchParams.get('jobId') === job.key);
+      if (!job) return route.fallback();
+      if (url.pathname.startsWith('/job_detail/')) return route.fulfill({ contentType: 'text/html', body: '<meta charset="utf-8"><h1 class="job-title">测试工程师</h1><div class="company-name">连续处理验证公司</div><div class="job-area">' + job.city + '</div><div class="salary">15-25K</div><form hidden><input type="password"></form><section class="job-detail-body">' + jd + '</section><a href="https://www.zhipin.com/web/geek/chat?bossId=' + job.key + '&jobId=' + job.key + '">立即沟通</a>' });
+      return route.fulfill({ contentType: 'text/html', body: '<meta charset="utf-8"><textarea class="chat-input"></textarea><button onclick="add(document.querySelector(\'textarea\').value);document.querySelector(\'textarea\').value=\'\'">发送</button>' + (job.pdf ? '<input type="file" accept=".pdf,.docx" onchange="const f=this.files[0];document.querySelector(\'[data-resume-selected]\').textContent=f.name;f.slice(0,5).text().then(magic=>fixtureReceipt({kind:\'file\',name:f.name,type:f.type,magic}))"><div data-resume-selected>旧简历.docx</div><button onclick="add(document.querySelector(\'[data-resume-selected]\').textContent)">发送附件简历</button>' : '') + '<script>function add(value){const p=document.createElement(\'p\');p.setAttribute(\'data-message-outgoing\',\'\');p.textContent=value;document.body.append(p);fixtureReceipt({kind:\'message\',jobId:new URL(location.href).searchParams.get(\'jobId\'),value})}</script>' });
+    });
+    await panel.evaluate(async () => {
+      await new Promise(resolve => chrome.storage.local.set({ jobs: [], deliveryRecords: {}, applicationQueue: [], autopilotRun: null, workflowSettings: { autoQueue: true, mode: 'deliver', pageLimit: 1, dailyLimit: 20, boss: { titles: '软件测试', cities: '上海，杭州', filters: {} } }, platformSearchSettings: { boss: { keyword: '软件测试', city: '上海，杭州', filters: {} }, zhaopin: {} }, selectedPlatform: 'boss' }, resolve));
+    });
+    await panel.reload(); await panel.evaluate(() => JobWorkspace.ready);
+    for (let i = 0; i < 3; i++) await prepareSearchTab();
+    await panel.bringToFront();
+    const before = await worker.evaluate(() => testTabOperations.length);
+    await panel.locator('#startAutopilot').click();
+    await panel.waitForFunction(() => document.querySelector('#autopilotStatus').textContent.includes('已启动独立任务页'));
+    let runner, state;
+    for (let i = 0; i < 300; i++) {
+      const navigation = await worker.evaluate(() => testNavigationQueue.splice(0));
+      for (const tab of navigation) {
+        const page = pagesByTabId.get(tab.id); assert.ok(page);
+        if (tab.url.includes('autopilot=')) runner = page;
+        await page.goto(tab.url);
+      }
+      state = await panel.evaluate(() => new Promise(resolve => chrome.storage.local.get({ autopilotRun: {}, applicationQueue: [], deliveryRecords: {} }, resolve)));
+      if (state.autopilotRun.status === 'complete') break;
+      await panel.waitForTimeout(150);
+    }
+    assert.equal(state.autopilotRun.status, 'complete', JSON.stringify(state));
+    assert.equal(state.applicationQueue.length, 2); assert.equal(modelCalls, 2);
+    assert.equal(state.deliveryRecords['boss:' + jobs[0].key].state, 'resume-sent');
+    assert.equal(state.deliveryRecords['boss:' + jobs[1].key].state, 'text-resume-sent');
+    assert.equal(receipts.filter(receipt => receipt.kind === 'file').length, 1);
+    assert.equal(receipts.find(receipt => receipt.kind === 'file').magic, '%PDF-');
+    assert.equal(receipts.find(receipt => receipt.kind === 'file').type, 'application/pdf');
+    assert.ok(receipts.some(receipt => receipt.jobId === jobs[1].key && receipt.value === resume));
+    const operations = await worker.evaluate(before => testTabOperations.slice(before), before);
+    const searches = operations.filter(operation => operation.url.includes('/web/geek/jobs'));
+    const details = operations.filter(operation => operation.url.includes('/job_detail/') || operation.url.includes('/web/geek/chat'));
+    assert.equal(searches.length, 2); assert.equal(new Set(searches.map(operation => operation.id)).size, 1);
+    assert.equal(details.length, 4); assert.equal(new Set(details.map(operation => operation.id)).size, 1);
+    assert.ok(operations.every(operation => operation.active !== true), '后台执行不请求切到前台');
+    assert.equal((await send({ type: 'GET_RECENT_SEARCH' })).searches.length, 0);
+    const messageCount = receipts.length;
+    await runner.reload(); await runner.waitForFunction(() => document.querySelector('#autopilotStatus').textContent.includes('本轮已完成'));
+    const repeated = await send({ type: 'DELIVERY_ACTION', url: 'https://www.zhipin.com/job_detail/' + jobs[1].key + '.html', action: 'send-text-resume', confirmed: true, bindingConfirmed: true, binding: state.deliveryRecords['boss:' + jobs[1].key].events.at(-1).binding, textResume: resume });
+    assert.equal(repeated.ok, false); assert.equal(receipts.length, messageCount);
+    await runner.close();
   });
 
   await check('大字号可保存并同步到工作台，重复打开会复用标签页', async () => {

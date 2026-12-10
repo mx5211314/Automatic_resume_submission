@@ -1,7 +1,7 @@
 'use strict';
 (function (root) {
   var platforms = root.RecruitmentPlatforms || (typeof require === 'function' ? require('./platforms.js') : null);
-  var states = { queued: '待处理', processing: '处理中', prepared: '材料已准备', 'needs-action': '需要处理', 'needs-confirmation': '结果待核实', applied: '已申请', 'greeting-filled': '问候已填入', 'greeting-sent': '问候已发送', 'image-sent': '图片已发送', 'resume-selected': '定制简历已选中', 'resume-sent': '附件已发送', 'verified-not-sent': '已核实未发送', failed: '处理失败', skipped: '已跳过', submitting: '正在提交' };
+  var states = { queued: '待处理', processing: '处理中', prepared: '材料已准备', 'needs-action': '需要处理', 'needs-confirmation': '结果待核实', applied: '已申请', 'greeting-filled': '问候已填入', 'greeting-sent': '问候已发送', 'text-resume-sent': '文字简历已发送', 'image-sent': '图片已发送', 'resume-selected': '定制简历已选中', 'resume-sent': '附件已发送', 'verified-not-sent': '已核实未发送', failed: '处理失败', skipped: '已跳过', submitting: '正在提交' };
   var skillWords = ['Java', 'JavaScript', 'TypeScript', 'Python', 'Go', 'C++', 'Spring Boot', 'Spring Cloud', 'MyBatis', 'Vue', 'React', 'MySQL', 'Redis', 'Docker', 'Kubernetes', 'Linux', 'Nginx', 'Shell', 'Jenkins', 'Terraform', 'Prometheus', 'Postman', 'JMeter', 'Selenium', 'Playwright', 'pytest', 'SQL', 'Excel', 'Power BI', 'Tableau', 'Axure', 'Figma', '测试用例', '接口测试', '自动化测试', '运维', '数据分析', '产品规划', '内容运营'];
   function list(value) { return (Array.isArray(value) ? value : String(value || '').split(/[,，;；、\n]+/)).map(function (s) { return String(s).trim(); }).filter(Boolean); }
   function hash(value) { var a = 2166136261, b = 5381; value = String(value || ''); for (var i = 0; i < value.length; i++) { a = Math.imul(a ^ value.charCodeAt(i), 16777619); b = Math.imul(b, 33) ^ value.charCodeAt(i); } return (a >>> 0).toString(36) + (b >>> 0).toString(36); }
@@ -18,10 +18,25 @@
     var unit = match[4] || match[2]; if (!unit && +match[3] < 1000) return null;
     return { min: +match[1] * factor(match[2] || unit), max: +match[3] * factor(unit) };
   }
+  function titleMatches(actual, wanted) {
+    if (has(actual, wanted)) return true;
+    var languages = ['Java', 'Python', 'Go', 'C++', 'C#', 'PHP', 'Android', 'iOS', 'JavaScript', 'TypeScript'];
+    var requested = languages.filter(function (word) { return has(wanted, word); });
+    if (requested.length && !requested.some(function (word) { return has(actual, word); })) return false;
+    function family(value) {
+      if (/硬件|芯片|汽车|机械|射频|电气/.test(value)) return '';
+      if (/软件测试|测试工程师|测试开发|自动化测试|\b(?:QA|SDET)\b/i.test(value)) return 'test';
+      if (/前端|frontend|front.end/i.test(value)) return 'frontend';
+      if (/后端|后台|服务端|backend|back.end/i.test(value) || languages.slice(0, 6).some(function (word) { return has(value, word); }) && /开发|工程师/.test(value)) return 'backend';
+      if (/运维|DevOps|\bSRE\b/i.test(value)) return 'operations';
+      return '';
+    }
+    var target = family(wanted); return !!target && target === family(actual);
+  }
   function evaluate(job, criteria, resume) {
     criteria = criteria || {}; var failed = [], unknown = [], passed = []; var content = (job.title || '') + '\n' + (job.description || '');
     var titles = list(criteria.titles), cities = list(criteria.cities);
-    if (titles.length) { if (!job.title) unknown.push('岗位名称缺失'); else if (!titles.some(function (x) { return has(job.title, x); })) failed.push('岗位名称不符合'); else passed.push('岗位符合'); }
+    if (titles.length) { if (!job.title) unknown.push('岗位名称缺失'); else if (!titles.some(function (x) { return titleMatches(job.title, x); })) failed.push('岗位名称不符合'); else passed.push('岗位符合'); }
     if (cities.length) { if (!job.location) unknown.push('城市缺失'); else if (!cities.some(function (x) { return job.location.toLowerCase().includes(x.toLowerCase()); })) failed.push('城市不符合'); else passed.push('城市符合'); }
     if (+criteria.salaryMin > 0) { var pay = salary(job.salary); if (!pay) unknown.push('月薪范围无法确认'); else if (pay.max < +criteria.salaryMin) failed.push('薪资低于下限'); else if (pay.min < +criteria.salaryMin) unknown.push('薪资区间跨越下限'); else passed.push('薪资符合'); }
     var blocked = list(criteria.blacklist); if (blocked.length && !job.company) unknown.push('公司名称缺失，无法检查黑名单');
@@ -65,7 +80,7 @@
   }
   function variantKey(resumeId, original, job, jd) { return resumeId + ':' + hash(original) + ':' + job.id + ':' + hash(jd == null ? job.description : jd); }
   function binding(job, draft, filename) { return { jobKey: jobKey(job), title: job.title || '', company: job.company || '', variantId: draft.id || '', resumeId: draft.resumeId || '', resumeHash: hash(draft.resume), greetingHash: hash(draft.greeting), jdHash: hash(draft.jd), filename: filename || '', createdAt: Date.now() }; }
-  function blocks(record, action) { if (!record) return false; if (['submitting', 'needs-confirmation', 'applied', 'resume-sent'].includes(record.state)) return true; var last = {}; (record.events || []).forEach(function (event, index) { last[event.id || ('legacy-' + index)] = event; }); return Object.values(last).some(function (event) { return event.state === 'resume-sent' || event.action === action && ['submitting', 'needs-confirmation', 'applied', 'greeting-sent', 'image-sent'].includes(event.state); }); }
-  var api = { states: states, skills: skillWords, list: list, hash: hash, jobKey: jobKey, salary: salary, evaluate: evaluate, review: review, variantKey: variantKey, binding: binding, blocks: blocks, requirements: requirements, mergeDetail: mergeDetail };
+  function blocks(record, action) { if (!record) return false; if (['submitting', 'needs-confirmation', 'applied', 'resume-sent'].includes(record.state)) return true; if (record.state === 'text-resume-sent' && action === 'send-text-resume') return true; var last = {}; (record.events || []).forEach(function (event, index) { last[event.id || ('legacy-' + index)] = event; }); return Object.values(last).some(function (event) { return event.state === 'resume-sent' || event.action === action && ['submitting', 'needs-confirmation', 'applied', 'greeting-sent', 'text-resume-sent', 'image-sent'].includes(event.state); }); }
+  var api = { states: states, skills: skillWords, list: list, hash: hash, jobKey: jobKey, salary: salary, titleMatches: titleMatches, evaluate: evaluate, review: review, variantKey: variantKey, binding: binding, blocks: blocks, requirements: requirements, mergeDetail: mergeDetail };
   root.JobWorkflow = api; if (typeof module !== 'undefined') module.exports = api;
 })(typeof globalThis !== 'undefined' ? globalThis : this);
