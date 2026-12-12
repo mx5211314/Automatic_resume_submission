@@ -2,7 +2,7 @@
 (function (root) {
   var platforms = root.RecruitmentPlatforms || (typeof require === 'function' ? require('./platforms.js') : null);
   var states = { queued: '待处理', processing: '处理中', prepared: '材料已准备', 'needs-action': '需要处理', 'needs-confirmation': '结果待核实', applied: '已申请', 'greeting-filled': '问候已填入', 'greeting-sent': '问候已发送', 'text-resume-sent': '文字简历已发送', 'image-sent': '图片已发送', 'resume-selected': '定制简历已选中', 'resume-sent': '附件已发送', 'verified-not-sent': '已核实未发送', failed: '处理失败', skipped: '已跳过', submitting: '正在提交' };
-  var skillWords = ['Java', 'JavaScript', 'TypeScript', 'Python', 'Go', 'C++', 'Spring Boot', 'Spring Cloud', 'MyBatis', 'Vue', 'React', 'MySQL', 'Redis', 'Docker', 'Kubernetes', 'Linux', 'Nginx', 'Shell', 'Jenkins', 'Terraform', 'Prometheus', 'Postman', 'JMeter', 'Selenium', 'Playwright', 'pytest', 'SQL', 'Excel', 'Power BI', 'Tableau', 'Axure', 'Figma', '测试用例', '接口测试', '自动化测试', '运维', '数据分析', '产品规划', '内容运营'];
+  var skillWords = ['Java', 'JavaScript', 'TypeScript', 'Python', 'Go', 'C++', 'Spring Boot', 'Spring Cloud', 'MyBatis', 'Gin', 'GORM', 'gRPC', 'Kafka', 'Elasticsearch', 'ClickHouse', 'Vue', 'React', 'MySQL', 'Redis', 'Docker', 'Kubernetes', 'Linux', 'Nginx', 'Shell', 'Jenkins', 'Terraform', 'Prometheus', 'Postman', 'JMeter', 'Selenium', 'Playwright', 'pytest', 'SQL', 'Excel', 'Power BI', 'Tableau', 'Axure', 'Figma', '测试用例', '接口测试', '自动化测试', '运维', '数据分析', '产品规划', '内容运营', '选题策划', '文案撰写', '剪映', '短视频', '小红书', '抖音'];
   function list(value) { return (Array.isArray(value) ? value : String(value || '').split(/[,，;；、\n]+/)).map(function (s) { return String(s).trim(); }).filter(Boolean); }
   function hash(value) { var a = 2166136261, b = 5381; value = String(value || ''); for (var i = 0; i < value.length; i++) { a = Math.imul(a ^ value.charCodeAt(i), 16777619); b = Math.imul(b, 33) ^ value.charCodeAt(i); } return (a >>> 0).toString(36) + (b >>> 0).toString(36); }
   function jobKey(job) {
@@ -74,7 +74,8 @@
       else if (required.length < 2) unknown.push('岗位技能线索不足，暂不自动联系');
       else if (!matched.length || matched.length / required.length * 100 < minimum) failed.push('简历技能匹配不足：' + matched.length + '/' + required.length + '（至少 ' + minimum + '%）');
     }
-    return { eligible: !failed.length && !unknown.length, failed: failed, unknown: unknown, passed: passed, matched: matched, missing: missing, preferred: preferred, score: required.length ? Math.round(matched.length / required.length * 100) : null };
+    function evidence(text, words) { return words.map(function (word) { return { skill: word, excerpt: String(text || '').split(/[\n。；]/).find(function (line) { return has(line, word); }).slice(0, 240) }; }); }
+    return { eligible: !failed.length && !unknown.length, failed: failed, unknown: unknown, passed: passed, matched: matched, missing: missing, preferred: preferred, score: required.length ? Math.round(matched.length / required.length * 100) : null, evidence: { job: evidence(content, required), resume: evidence(resume, matched) } };
   }
   function deliverySummary(record) {
     var events = record && record.events || [], labels = [];
@@ -93,15 +94,29 @@
   function review(original, revised) {
     var issues = [], before = String(original || ''), after = String(revised || '');
     var numbers = after.match(/\d+(?:[.,]\d+)*(?:%|％|年|个月|万|亿|倍|人|次|项)?|[一二三四五六七八九十]+年/g) || [];
-    Array.from(new Set(numbers)).forEach(function (value) { if (!before.includes(value)) issues.push('新增数字或年限：' + value); });
+    var originalNumbers = new Set(before.match(/\d+(?:[.,]\d+)*(?:%|％|年|个月|万|亿|倍|人|次|项)?|[一二三四五六七八九十]+年/g) || []);
+    Array.from(new Set(numbers)).forEach(function (value) { if (!originalNumbers.has(value)) issues.push('新增数字或年限：' + value); });
     skillWords.forEach(function (word) { if (has(after, word) && !has(before, word)) issues.push('新增技能表述：' + word); });
     var facts = after.match(/[\u3400-\u9fffA-Za-z]{2,25}(?:有限公司|大学|学院)|博士|硕士|本科|大专|精通[^，。；\n]{0,18}/g) || [];
     Array.from(new Set(facts)).forEach(function (value) { if (!before.includes(value)) issues.push('新增单位、学历或熟练度：' + value); });
     return { issues: issues.slice(0, 60), changed: before !== after, note: '规则检查仅提示可疑改动，未提示不代表事实已核实。' };
   }
+  function reviewDraft(original, draft, job) {
+    var greeting = String(draft.greeting || ''), company = String(job && job.company || '').trim();
+    // 仅略过称呼中的目标公司；候选人自述的任职经历仍逐字检查。
+    if (company) { var escaped = company.replace(/[\^$.*+?()[\]{}|]/g, '\\$&'); greeting = greeting.replace(new RegExp('^(?:您好|你好|尊敬的)[，,、\\s]*' + escaped + '(?:的?(?:招聘团队|招聘负责人|HR))?[，,：:！!\\s]*(?=$|[，,。！!\\s]|我|很|看|希|想|对)', 'i'), '您好，'); }
+    var resumeResult = review(original, draft.resume), greetingResult = review(original, greeting);
+    return { resume: resumeResult, greeting: greetingResult, issues: resumeResult.issues.map(function (issue) { return '简历：' + issue; }).concat(greetingResult.issues.map(function (issue) { return '问候：' + issue; })), note: resumeResult.note };
+  }
+  function unresolved(record) {
+    if (!record) return false;
+    if (['submitting', 'needs-confirmation'].includes(record.state)) return true;
+    var last = {}; (record.events || []).forEach(function (event, index) { last[event.id || ('legacy-' + index)] = event; });
+    return Object.values(last).some(function (event) { return ['submitting', 'needs-confirmation'].includes(event.state); });
+  }
   function variantKey(resumeId, original, job, jd) { return resumeId + ':' + hash(original) + ':' + job.id + ':' + hash(jd == null ? job.description : jd); }
   function binding(job, draft, filename) { return { jobKey: jobKey(job), title: job.title || '', company: job.company || '', variantId: draft.id || '', resumeId: draft.resumeId || '', resumeHash: hash(draft.resume), greetingHash: hash(draft.greeting), jdHash: hash(draft.jd), filename: filename || '', createdAt: Date.now() }; }
   function blocks(record, action) { if (!record) return false; if (['submitting', 'needs-confirmation', 'applied', 'resume-sent'].includes(record.state)) return true; if (record.state === 'text-resume-sent' && action === 'send-text-resume') return true; var last = {}; (record.events || []).forEach(function (event, index) { last[event.id || ('legacy-' + index)] = event; }); return Object.values(last).some(function (event) { return event.state === 'resume-sent' || event.action === action && ['submitting', 'needs-confirmation', 'applied', 'greeting-sent', 'text-resume-sent', 'image-sent'].includes(event.state); }); }
-  var api = { states: states, skills: skillWords, list: list, hash: hash, jobKey: jobKey, salary: salary, titleMatches: titleMatches, evaluate: evaluate, deliverySummary: deliverySummary, review: review, variantKey: variantKey, binding: binding, blocks: blocks, requirements: requirements, mergeDetail: mergeDetail };
+  var api = { states: states, skills: skillWords, list: list, hash: hash, jobKey: jobKey, salary: salary, titleMatches: titleMatches, evaluate: evaluate, deliverySummary: deliverySummary, review: review, reviewDraft: reviewDraft, unresolved: unresolved, variantKey: variantKey, binding: binding, blocks: blocks, requirements: requirements, mergeDetail: mergeDetail };
   root.JobWorkflow = api; if (typeof module !== 'undefined') module.exports = api;
 })(typeof globalThis !== 'undefined' ? globalThis : this);

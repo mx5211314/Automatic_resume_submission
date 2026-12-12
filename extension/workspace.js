@@ -247,9 +247,17 @@
       if (!job.description || job.description.length < 60 || job.descriptionKind !== 'detail') throw new Error('未采集到足够完整的岗位详情');
       await saveLibrary(); var original = $('#resume').value, id = currentResumeId, key = JobWorkflow.variantKey(id, original, job, job.description);
       options = options || {};
+      async function checkQueue() {
+        if (signal && signal.aborted) throw new DOMException('已取消', 'AbortError');
+        if (!options.queueId) return;
+        var status = await new Promise(function (resolve, reject) { chrome.runtime.sendMessage({ type: 'QUEUE_PREFLIGHT', id: options.queueId, owner: options.owner, url: job.url, mode: options.mode }, function (value) { if (chrome.runtime.lastError || !value || !value.ok || value.paused) reject(new Error(value && (value.error || value.note) || '队列已暂停，本次未调用模型')); else resolve(value); }); });
+        return status;
+      }
+      await checkQueue();
       if (variants[key] && !options.force) return variants[key];
       var messages = ResumeEngine.tailorMessages(original, job);
       if (options.issues && options.issues.length) messages.push({ role: 'user', content: '上次输出包含原始简历没有的事实，请重新生成完整结果。删除这些无依据的表述：' + options.issues.join('；') + '。不要把公司名、岗位要求和目标技能写进个人经历；没有的能力放到 gaps。只重新组织原稿已有事实。' });
+      await checkQueue();
       var result = ResumeEngine.parseResult(await ResumeEngine.callModel(modelSettings(), $('#modelKey').value.trim(), messages, signal));
       if (id !== currentResumeId || original !== $('#resume').value) throw new Error('原始简历已切换，本次任务停止，请重新排队');
       var prior = variants[key];

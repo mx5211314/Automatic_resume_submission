@@ -151,7 +151,10 @@
   }
 
   function scan() {
-    if (!scanningEnabled || !filtersReady || !document.body || isLoginPage()) return;
+    if (!scanningEnabled || !document.body) return;
+    var pageStatus = RecruitmentPage.status();
+    if (pageStatus.blocked) { chrome.runtime.sendMessage({ type: 'PLATFORM_BLOCKED', state: pageStatus.state, note: pageStatus.error }, function () { void chrome.runtime.lastError; }); return; }
+    if (!filtersReady) return;
     var detailPage = isDetailPage();
     if (detailPage) { var detailJob = extractDetail(); if (detailJob) sendJob(detailJob); }
     var links = document.querySelectorAll('a[href]');
@@ -214,6 +217,7 @@
       sendResponse(detail ? { ok: true, job: detail } : detailFailure()); return;
     }
     if (message.type === 'NEXT_SEARCH_PAGE') {
+      var nextStatus = RecruitmentPage.status(); if (nextStatus.blocked) { chrome.runtime.sendMessage({ type: 'PLATFORM_BLOCKED', state: nextStatus.state, note: nextStatus.error }, function () { void chrome.runtime.lastError; }); sendResponse({ ok: false, state: nextStatus.state, error: nextStatus.error }); return; }
       if (!scanningEnabled || !filtersReady || isLoginPage()) { sendResponse({ ok: false, error: '采集已暂停、筛选未确认或需要登录' }); return; }
       var next = Array.from(document.querySelectorAll('a,button,[role=button]')).filter(function (node) { return node.getClientRects().length && !node.disabled && node.getAttribute('aria-disabled') !== 'true' && !/disabled/.test(node.className || '') && (node.getAttribute('rel') === 'next' || /^(下一页|下页|Next)$/i.test((node.innerText || node.getAttribute('aria-label') || '').trim())); });
       if (next.length !== 1) { sendResponse({ ok: true, end: true, note: '没有唯一可确认的下一页入口' }); return; }

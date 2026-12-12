@@ -8,14 +8,14 @@ const flow = require('../workflow.js');
 const platforms = require('../platforms.js');
 const exporter = require('../resume-export.js');
 const job = n => ({ id: 'job-' + n, title: '测试工程师', company: '示例科技公司', location: '上海', salary: '15-25K', description: '负责接口测试和测试用例，使用 Postman', url: 'https://jobs.zhaopin.com/jobdetail/' + n });
-function harness(state = {}, respond) {
+function harness(state = {}, respond, clock = Date) {
   const listeners = [], messages = [];
   const chrome = {
-    storage: { local: { get(defaults, cb) { queueMicrotask(() => cb(structuredClone({ ...defaults, ...state }))); }, set(value, cb) { Object.assign(state, structuredClone(value)); queueMicrotask(() => cb && cb()); } } },
+    storage: { local: { get(defaults, cb) { queueMicrotask(() => cb(structuredClone(Object.fromEntries(Object.entries(defaults).map(([key, fallback]) => [key, Object.hasOwn(state, key) ? state[key] : fallback]))))); }, set(value, cb) { Object.assign(state, structuredClone(value)); queueMicrotask(() => cb && cb()); } } },
     runtime: { getURL(value) { return 'chrome-extension://fixture/' + value; }, onMessage: { addListener(fn) { listeners.push(fn); } } },
     tabs: { query(filter, cb) { cb([{ id: 1, url: job('a').url }, { id: 2, url: job('b').url }]); }, create(value, cb) { messages.push({ create: value }); cb({ id: 9, url: value.url }); }, sendMessage(id, message, cb) { messages.push(message); queueMicrotask(() => respond ? respond(message, cb) : cb({ ok: true, state: 'applied', note: '测试成功' })); } }
   };
-  vm.runInNewContext(fs.readFileSync(path.join(__dirname, '../workflow-background.js'), 'utf8'), { chrome, JobWorkflow: flow, RecruitmentPlatforms: platforms, URL, Date, Promise, Object, String, Number, Math, Error, setTimeout, clearTimeout });
+  vm.runInNewContext(fs.readFileSync(path.join(__dirname, '../workflow-background.js'), 'utf8'), { chrome, JobWorkflow: flow, RecruitmentPlatforms: platforms, URL, Date: clock, Promise, Object, String, Number, Math, Error, setTimeout, clearTimeout });
   return { state, messages, call(message, sender = {}) { return new Promise(resolve => listeners[0](message, sender, resolve)); } };
 }
 const binding = n => flow.binding(job(n), { id: 'v1', resumeId: 'qa', resume: '测试工程师简历', greeting: '您好', jd: '岗位详情' }, '定制-v1.docx');
@@ -135,10 +135,14 @@ test('无简历绑定不能申请；平台页不能伪装侧栏发起投递', as
   const h = harness(); assert.equal((await h.call({ ...apply('a'), binding: null })).ok, false);
   assert.equal((await h.call(apply('a'), { tab: { id: 7 }, url: 'https://jobs.zhaopin.com/jobdetail/a' })).ok, false); assert.equal(h.messages.length, 0);
 });
-test('结果待核实阻止重投，确认未发送后才允许重新处理', async () => {
+test('结果待核实阻止重投，核实未发送后仍须手动继续才允许重新处理', async () => {
   const h = harness({}, (message, cb) => cb({ ok: true, state: 'needs-confirmation', note: '无回执' }));
   await h.call(apply('a')); assert.equal((await h.call(apply('a'))).ok, false);
   assert.equal((await h.call({ type: 'RECONCILE_DELIVERY', url: job('a').url, confirmed: true, state: 'failed' })).ok, true);
+  assert.equal(h.state.queuePaused, true); assert.equal(flow.unresolved(h.state.deliveryRecords['zhaopin:a']), false);
+  assert.equal((await h.call(apply('a'))).ok, false); assert.equal(h.messages.length, 1);
+  assert.equal((await h.call({ type: 'QUEUE_CONTROL', paused: false })).ok, false);
+  assert.equal((await h.call({ type: 'QUEUE_CONTROL', paused: false, confirmed: true, pauseId: h.state.queuePauseReason.id })).ok, true);
   assert.equal((await h.call(apply('a'))).state, 'needs-confirmation'); assert.equal(h.messages.length, 2);
 });
 test('成功上传记录不阻止随后申请；每日上限跨岗位生效', async () => {
@@ -179,7 +183,10 @@ test('后台在每次外发前检查当前简历，另一页面切换原稿后�
 test('确认未发送仍计入每日申请次数，后台重启不清零', async () => {
   const h = harness({ workflowSettings: { dailyLimit: 1 } }, (message, cb) => cb({ ok: true, state: 'needs-confirmation', note: '无回执' }));
   await h.call(apply('a')); await h.call({ type: 'RECONCILE_DELIVERY', url: job('a').url, state: 'failed', confirmed: true });
-  const restarted = harness(h.state), blocked = await restarted.call(apply('b'));
+  const restarted = harness(h.state);
+  const continued = await restarted.call({ type: 'QUEUE_CONTROL', paused: false, confirmed: true, pauseId: restarted.state.queuePauseReason.id });
+  assert.equal(continued.ok, false); assert.match(continued.error, /上限/);
+  const blocked = await restarted.call(apply('b'));
   assert.equal(blocked.ok, false); assert.match(blocked.error, /上限/); assert.equal(restarted.messages.length, 0);
 });
 test('BOSS 问候已发送后可发附件，附件成功后阻止重复上传与发送', async () => {
@@ -242,4 +249,162 @@ test('文字简历单独持久化，刷新不重复发送且后续仍可发附�
   assert.equal((await restored.call({...apply('a'),action:'send-text-resume',textResume:text})).ok,false);
   assert.equal(restored.messages.length,0);
   assert.equal((await h.call({...apply('a'),action:'send-resume'})).state,'resume-sent');
+});
+
+test('异常暂停原因持久化，重启与重复暂停不覆盖，旧确认不能恢复', async () => {
+  const h = harness({ queuePaused: false, autopilotRun: { id: 'run-1', status: 'running' } }, (message, cb) => cb({ ok: false, state: 'verification', error: '请完成安全验证' }));
+  const result = await h.call({ type: 'GET_DELIVERY_STATE', url: job('a').url });
+  assert.equal(result.paused, true); assert.equal(result.pauseReason.kind, 'verification');
+  assert.equal(h.state.autopilotRun.status, 'paused');
+  const restarted = harness(h.state), pauseId = restarted.state.queuePauseReason.id;
+  await restarted.call({ type: 'QUEUE_PAUSE', note: '外层通用错误' });
+  await restarted.call({ type: 'QUEUE_CONTROL', paused: true });
+  assert.equal(restarted.state.queuePauseReason.id, pauseId);
+  assert.equal(restarted.state.queuePauseReason.note, '请完成安全验证');
+  assert.equal((await restarted.call({ type: 'QUEUE_CLAIM', owner: 'another-panel' })).paused, true);
+  assert.equal((await restarted.call({ type: 'QUEUE_CONTROL', paused: false, confirmed: true, pauseId: 'stale-id' })).ok, false);
+  assert.equal((await restarted.call({ type: 'QUEUE_CONTROL', paused: false, confirmed: true, pauseId })).ok, true);
+  assert.equal(restarted.state.queuePauseReason, null); assert.equal(restarted.state.queuePaused, false);
+});
+
+test('页面报告尝试过但未给出状态时，保存待核实并暂停其他外发', async () => {
+  const h = harness({ queuePaused: false }, (message, cb) => cb({ ok: false, attempted: true, error: '回执丢失' }));
+  const result = await h.call(apply('a'));
+  assert.equal(result.state, 'needs-confirmation'); assert.equal(result.paused, true);
+  assert.equal(h.state.deliveryRecords['zhaopin:a'].state, 'needs-confirmation');
+  assert.equal((await h.call(apply('b'))).ok, false); assert.equal(h.messages.length, 1);
+});
+
+test('搜索页登录或验证码通知暂停任务，扩展外的站点不能伪造通知', async () => {
+  const h = harness({ queuePaused: false });
+  const result = await h.call({ type: 'PLATFORM_BLOCKED', state: 'login', note: '请重新登录' }, { tab: { id: 1, url: job('a').url }, url: job('a').url });
+  assert.equal(result.ok, true); assert.equal(h.state.queuePauseReason.kind, 'login');
+  const untouched = harness({ queuePaused: false });
+  // 非招聘域的消息被直接忽略，不等待异步回调。
+  untouched.call({ type: 'PLATFORM_BLOCKED', state: 'verification' }, { tab: { id: 2 }, url: 'https://example.test/login' });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(untouched.state.queuePaused, false); assert.equal(untouched.state.queuePauseReason, undefined);
+});
+
+test('领取与详情和会话入口均提前检查额度，额度用尽不访问页面', async () => {
+  const h = harness({ queuePaused: false, workflowSettings: { dailyLimit: 1 } });
+  await h.call(apply('a'));
+  await h.call({ type: 'QUEUE_ADD', jobs: [job('b')] });
+  const item = h.state.applicationQueue[0];
+  item.state = 'processing'; item.owner = 'runner'; item.leaseUntil = Date.now() + 60000;
+  h.messages.length = 0;
+  const detail = await h.call({ type: 'FETCH_JOB_DETAIL', url: job('b').url, queueId: item.id, owner: 'runner', mode: 'deliver' });
+  assert.equal(detail.paused, true); assert.equal(detail.pauseReason.kind, 'daily-limit');
+  const prepare = await h.call({ type: 'PREPARE_JOB_PAGE', url: job('b').url, queueId: item.id, owner: 'runner', mode: 'deliver' });
+  assert.equal(prepare.paused, true); assert.equal(h.messages.length, 0);
+  assert.equal((await h.call({ type: 'QUEUE_PREFLIGHT', id: item.id, owner: 'other', url: job('b').url })).ok, false);
+  const claimant = harness({ ...h.state, queuePaused: false, queuePauseReason: null, applicationQueue: [{ ...item, state: 'queued' }] });
+  const claim = await claimant.call({ type: 'QUEUE_CLAIM', owner: 'new-runner' });
+  assert.equal(claim.paused, true); assert.equal(claimant.state.applicationQueue[0].state, 'queued');
+});
+
+test('仅准备模式不受联系额度限制，上传选中不计数，同岗位后续材料只计一次', async () => {
+  const h = harness({ queuePaused: false, workflowSettings: { dailyLimit: 1 } }, (message, cb) => cb({ ok: true, state: message.action === 'upload-resume' ? 'resume-selected' : 'greeting-sent' }));
+  await h.call({ ...apply('a'), action: 'upload-resume' });
+  assert.equal((await h.call({ type: 'QUEUE_GET' })).quota.used, 0);
+  await h.call({ ...apply('a'), action: 'send-greeting' });
+  await h.call({ ...apply('a'), action: 'send-text-resume' });
+  assert.equal((await h.call({ type: 'QUEUE_GET' })).quota.used, 1);
+  const check = await h.call({ type: 'QUEUE_PREFLIGHT', url: job('b').url, mode: 'prepare' });
+  assert.equal(check.paused, false);
+  assert.equal((await h.call({ type: 'QUEUE_PREFLIGHT', url: job('a').url, mode: 'deliver' })).paused, false);
+});
+
+test('北京时间跨日刷新额度，前一天的上限暂停仍需手动恢复', async () => {
+  let now = Date.parse('2026-12-12T15:59:59Z');
+  class Clock extends Date { constructor(...args) { super(...(args.length ? args : [now])); } static now() { return now; } }
+  const h = harness({ queuePaused: false, workflowSettings: { dailyLimit: 1 } }, null, Clock);
+  await h.call(apply('a'));
+  assert.equal(h.state.deliveryRecords['zhaopin:a'].events[0].day, '2026-12-12');
+  assert.equal((await h.call({ type: 'QUEUE_PREFLIGHT', url: job('b').url })).paused, true);
+  const pauseId = h.state.queuePauseReason.id;
+  now = Date.parse('2026-12-12T16:00:00Z');
+  assert.equal((await h.call({ type: 'QUEUE_GET' })).quota.used, 0);
+  assert.equal((await h.call({ type: 'QUEUE_PREFLIGHT', url: job('b').url })).paused, true);
+  assert.equal((await h.call({ type: 'QUEUE_CONTROL', paused: false, confirmed: true, pauseId })).ok, true);
+  assert.equal((await h.call({ type: 'QUEUE_PREFLIGHT', url: job('b').url })).paused, false);
+});
+
+test('核实已发送解除历史待核实状态，保留额度及同一操作的防重复', async () => {
+  const h = harness({}, (message, cb) => cb({ ok: true, state: 'needs-confirmation', note: '未收到回执' }));
+  await h.call({ ...apply('a'), action: 'send-greeting' });
+  const pauseId = h.state.queuePauseReason.id;
+  assert.equal((await h.call({ type: 'QUEUE_CONTROL', paused: false, confirmed: true, pauseId })).ok, false);
+  await h.call({ type: 'RECONCILE_DELIVERY', url: job('a').url, confirmed: true, state: 'greeting-sent' });
+  const record = h.state.deliveryRecords['zhaopin:a'];
+  assert.equal(flow.unresolved(record), false); assert.equal(flow.blocks(record, 'send-greeting'), true);
+  assert.equal(flow.blocks(record, 'send-resume'), false);
+  assert.equal((await h.call({ type: 'QUEUE_GET' })).quota.used, 1);
+  assert.equal(h.state.queuePaused, true);
+  assert.equal((await h.call({ type: 'QUEUE_CONTROL', paused: false, confirmed: true, pauseId })).ok, true);
+});
+
+function queueItem(n, state = 'queued') { return { id: 'item-' + n, jobKey: flow.jobKey(job(n)), job: job(n), resumeId: '', resumeHash: '', criteriaHash: '', state }; }
+
+test('满载时归档已结束任务，处理中及待处理和待核实任务全部保留', async () => {
+  const protectedItems = [queueItem('processing', 'processing'), queueItem('action', 'needs-action'), queueItem('pending', 'needs-confirmation'), queueItem('unresolved', 'failed')];
+  const h = harness({ applicationQueue: [...Array.from({ length: 296 }, (_, i) => queueItem(i, ['applied', 'prepared', 'skipped', 'failed'][i % 4])), ...protectedItems], deliveryRecords: { 'zhaopin:unresolved': { state: 'needs-confirmation', events: [] } } });
+  const result = await h.call({ type: 'QUEUE_ADD', jobs: [job('new')] });
+  assert.equal(result.added, 1); assert.equal(result.archived, 296); assert.equal(result.capacitySkipped, 0);
+  for (const item of protectedItems) assert.ok(h.state.applicationQueue.some(entry => entry.id === item.id));
+  assert.equal(h.state.queueArchive.length, 296);
+  assert.equal((await h.call({ type: 'QUEUE_ADD', jobs: [job(0)] })).added, 0, '归档条目仍参与去重');
+  const restored = await h.call({ type: 'QUEUE_RESTORE', id: 'item-0' });
+  assert.equal(restored.ok, true); assert.equal(h.state.applicationQueue.find(item => item.id === 'item-0').state, 'applied');
+  assert.equal(h.state.queueArchive.some(item => item.id === 'item-0'), false);
+});
+
+test('重复候选不会触发提前归档，容量充足时保留完整活动队列', async () => {
+  const h = harness({ applicationQueue: Array.from({ length: 299 }, (_, i) => queueItem(i, 'skipped')) });
+  const result = await h.call({ type: 'QUEUE_ADD', jobs: [job('only-new'), job('only-new'), job(0)] });
+  assert.equal(result.added, 1); assert.equal(result.archived, 0); assert.equal(result.items.length, 300);
+  assert.equal(result.duplicates, 2);
+});
+
+test('归档数量或体积满载时明确返回未加入数，不删除历史或处理中条目', async () => {
+  for (const archive of [Array.from({ length: 1000 }, (_, i) => queueItem('archived-' + i, 'skipped')), [{ ...queueItem('huge', 'skipped'), note: '中'.repeat(700000) }]]) {
+    const h = harness({ applicationQueue: Array.from({ length: 300 }, (_, i) => queueItem(i, 'skipped')), queueArchive: archive });
+    const result = await h.call({ type: 'QUEUE_ADD', jobs: [job('overflow')] });
+    assert.equal(result.added, 0); assert.equal(result.capacitySkipped, 1); assert.match(result.note, /已满/);
+    assert.equal(h.state.applicationQueue.length, 300); assert.equal(h.state.queueArchive.length, archive.length);
+    assert.equal((await h.call({ type: 'QUEUE_RESTORE', id: archive[0].id })).ok, false);
+  }
+});
+
+test('备份包含原稿、定制稿、回执与暂停原因，清理归档需明确确认且不清空回执', async () => {
+  const record = { state: 'applied', events: [] }, h = harness({ applicationQueue: [queueItem('a')], queueArchive: [queueItem('old', 'skipped')], queuePaused: true, queuePauseReason: { id: 'paused-1', kind: 'verification', note: '验证中' }, deliveryRecords: { 'zhaopin:b': record }, tailoredDrafts: { draft: { resume: '定制稿' } }, profile: { resume: '真实原稿' }, resumeLibrary: [{ id: 'source', resume: '真实原稿' }], modelSettings: { endpoint: 'https://model.fixture.test', key: '不可导出' }, resumeModelKey: '不可导出' });
+  const exported = await h.call({ type: 'QUEUE_EXPORT' });
+  assert.equal(exported.backup.format, 'resume-buddy-backup-v1'); assert.equal(exported.backup.data.profile.resume, '真实原稿');
+  assert.equal(exported.backup.data.tailoredDrafts.draft.resume, '定制稿'); assert.equal(exported.backup.data.queuePauseReason.id, 'paused-1');
+  assert.equal(JSON.stringify(exported.backup).includes('不可导出'), false);
+  assert.equal((await h.call({ type: 'QUEUE_CLEAR_ARCHIVE' })).ok, false); assert.equal(h.state.queueArchive.length, 1);
+  assert.equal((await h.call({ type: 'QUEUE_CLEAR_ARCHIVE', confirmed: true })).ok, true);
+  assert.equal(h.state.queueArchive.length, 0); assert.equal(h.state.deliveryRecords['zhaopin:b'].state, 'applied'); assert.equal(h.state.applicationQueue.length, 1);
+});
+
+test('技能匹配同时返回岗位和原稿摘录，Go 与运营方向可独立核对', () => {
+  for (const [title, description, resume] of [['Go 开发', '使用 Go、Gin、GORM 开发服务并结合 gRPC 与 Kafka。', '使用 Go、Gin、GORM 和 gRPC 完成项目。'], ['内容运营', '负责选题策划、文案撰写，使用剪映制作短视频。', '参与选题策划和文案撰写，使用剪映制作短视频。']]) {
+    const result = flow.evaluate({ ...job('a'), title, description }, { titles: title, requireResumeMatch: true }, resume);
+    assert.equal(result.eligible, true, title);
+    assert.ok(result.evidence.job.length >= 3); assert.ok(result.evidence.resume.length >= 3);
+    for (const evidence of result.evidence.resume) assert.ok(resume.includes(evidence.excerpt));
+    for (const evidence of result.evidence.job) assert.ok((title + '\n' + description).includes(evidence.excerpt));
+  }
+});
+
+test('事实检查精确比较数字，目标公司仅在称呼中略过，简历和自述经历仍检查', () => {
+  assert.ok(flow.review('2024 年，提升 10%。', '202 年，提升 1%。').issues.length >= 2);
+  const original = '使用 Java 和 MySQL 完成项目。', company = '测试科技有限公司';
+  const valid = flow.reviewDraft(original, { resume: original, greeting: '您好，' + company + '招聘团队，我使用 Java 和 MySQL 完成项目。' }, { company });
+  assert.equal(valid.issues.length, 0);
+  for (const draft of [{ resume: '曾任职测试科技有限公司，使用 Java。', greeting: '您好' }, { resume: original, greeting: '您好，我曾任职测试科技有限公司，精通 Kubernetes，拥有 8年经验。' }]) {
+    const result = flow.reviewDraft(original, draft, { company });
+    assert.ok(result.issues.some(issue => /新增单位/.test(issue)));
+  }
+  assert.ok(flow.reviewDraft(original, { resume: original, greeting: '您好，我精通 Kafka 和 Gin。' }, { company }).issues.some(issue => /Kafka|Gin/.test(issue)));
 });
