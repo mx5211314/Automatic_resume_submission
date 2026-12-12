@@ -9,6 +9,21 @@
     try { var url = new URL(typeof job === 'string' ? job : job.url); var id = platforms.fromHost(url.hostname); if (!id || url.protocol !== 'https:') return ''; var match = id === 'boss' ? url.pathname.match(/\/job_detail\/([^/]+?)(?:\.html?)?$/i) : url.pathname.match(/\/(?:jobdetail|job_detail|jobs|position|positions)\/([^/]+?)(?:\.html?)?$/i); return id + ':' + (match ? match[1] : platforms.normalizeJobUrl(url.href)); } catch (_) { return ''; }
   }
   function has(text, word) { var escaped = word.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'); var aliases = { 'Spring Boot': 'Spring[ \t-]*Boot', 'Spring Cloud': 'Spring[ \t-]*Cloud', MyBatis: 'MyBatis(?:[ -]*Plus)?' }; return /[\u3400-\u9fff]/.test(word) ? String(text).toLowerCase().includes(word.toLowerCase()) : new RegExp('(^|[^a-z0-9])' + (aliases[word] || escaped) + '(?=$|[^a-z0-9])', 'i').test(text); }
+  function skillRequirements(job, resume) {
+    var title = String(job.title || ''), content = String(job.description || ''), core = [], bonus = [], category = 'core';
+    skillWords.forEach(function (word) { if (has(title, word)) core.push(word); });
+    content.split(/\r?\n|[。；;]/).forEach(function (line) {
+      if (!line.trim()) return;
+      var bonusMarker = /加分|优先考虑|优先项|优先条件|优先技能|有[^，,。；\n]{0,24}优先|preferred|nice.to.have/i;
+      var requiredMarker = /必须|必备|任职要求|岗位要求|任职资格|基本要求|硬性要求|required|essential/i;
+      if (requiredMarker.test(line)) category = 'core';
+      if (/^\s*(?:加分项|加分条件|优先项|优先条件|优先技能|preferred|nice.to.have)\s*[:：]?\s*$/i.test(line)) { category = 'bonus'; return; }
+      var clauses = line.split(/[，,]/), bonusLine = /加分|优先|preferred|nice.to.have/i.test(line) && !requiredMarker.test(line);
+      clauses.forEach(function (part) { var target = requiredMarker.test(part) ? core : bonusMarker.test(part) || bonusLine || category === 'bonus' ? bonus : core; skillWords.forEach(function (word) { if (has(part, word) && !target.includes(word)) target.push(word); }); });
+    });
+    bonus = bonus.filter(function (word) { return !core.includes(word); });
+    return { core: core, bonus: bonus, coreMatched: core.filter(function (word) { return has(resume || '', word); }), bonusMatched: bonus.filter(function (word) { return has(resume || '', word); }) };
+  }
   function salary(value) {
     value = String(value || '').replace(/[,，]/g, '').replace(/\s/g, '');
     if (/面议|日|天|小时|年薪|\/年/.test(value)) return null;
@@ -66,7 +81,7 @@
       if (edge) { var amount = +edge[1] * (/[kK千]/.test(edge[2]) ? 1000 : edge[2] === '万' ? 10000 : 1); wanted = /以下/.test(edge[0]) ? { min: 0, max: amount } : { min: amount, max: Infinity }; }
       if (!wanted) unknown.push('薪资选项无法识别'); else if (!actualPay) unknown.push('薪资选项无法核对'); else if (actualPay.max < wanted.min || actualPay.min > wanted.max) failed.push('薪资档位不符合');
     }
-    var required = skillWords.filter(function (word) { return has(content, word); }), matched = required.filter(function (word) { return has(resume || '', word); }), missing = required.filter(function (word) { return !has(resume || '', word); });
+    var groups = skillRequirements(job, resume), required = groups.core, matched = groups.coreMatched, missing = required.filter(function (word) { return !matched.includes(word); });
     var preferred = list(criteria.skills).filter(function (word) { return has(content, word); });
     if (criteria.requireResumeMatch) {
       var minimum = Math.max(20, Math.min(100, +criteria.minResumeScore || 50));
@@ -75,7 +90,11 @@
       else if (!matched.length || matched.length / required.length * 100 < minimum) failed.push('简历技能匹配不足：' + matched.length + '/' + required.length + '（至少 ' + minimum + '%）');
     }
     function evidence(text, words) { return words.map(function (word) { return { skill: word, excerpt: String(text || '').split(/[\n。；]/).find(function (line) { return has(line, word); }).slice(0, 240) }; }); }
-    return { eligible: !failed.length && !unknown.length, failed: failed, unknown: unknown, passed: passed, matched: matched, missing: missing, preferred: preferred, score: required.length ? Math.round(matched.length / required.length * 100) : null, evidence: { job: evidence(content, required), resume: evidence(resume, matched) } };
+    var score = required.length ? Math.round(matched.length / required.length * 100) : null, bonusScore = groups.bonus.length ? Math.round(groups.bonusMatched.length / groups.bonus.length * 100) : 0;
+    // 按未取整的核心覆盖率优先排序，加分和偏好不能反超核心覆盖更高的岗位。
+    var coreCoverage = required.length ? matched.length / required.length : -1;
+    var priorityScore = (failed.length ? -1e10 : 0) + coreCoverage * 1e8 + bonusScore * 10 + Math.min(preferred.length, 99);
+    return { eligible: !failed.length && !unknown.length, failed: failed, unknown: unknown, passed: passed, matched: matched, missing: missing, preferred: preferred, score: score, priorityScore: priorityScore, core: groups.core, bonus: groups.bonus, bonusMatched: groups.bonusMatched, evidence: { job: evidence(content, required), resume: evidence(resume, matched), bonus: evidence(content, groups.bonus) } };
   }
   function deliverySummary(record) {
     var events = record && record.events || [], labels = [];

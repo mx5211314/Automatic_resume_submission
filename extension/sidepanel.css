@@ -142,6 +142,22 @@ h2 { font-size: 1.125rem; line-height: 1.5; margin: 0 0 6px; }
 .queue-list { max-height: 440px; overflow: auto; }
 .queue-row { padding: 14px 0; border-bottom: 1px solid var(--line); overflow-wrap: anywhere; font-size: 1rem; }
 .queue-row p { font-size: .9375rem; line-height: 1.8; margin: 6px 0; color: var(--muted); }
+.application-section, .resume-preview, .backup-import { min-width: 0; }
+.backup-import { display: grid; gap: 10px; padding: 14px 0; }
+.backup-import input[type="file"] { max-width: 100%; font-size: .9375rem; }
+.application-section input, .application-section textarea, .application-section select, .resume-preview select { max-width: 100%; min-width: 0; }
+.application-card { border: 1px solid var(--line); border-radius: 8px; padding: 14px; margin: 14px 0; display: grid; gap: 12px; overflow-wrap: anywhere; }
+.application-card h3 { margin: 0; font-size: 1rem; }
+.application-card p { margin: 0; }
+.application-card textarea { min-height: 90px; }
+.application-material > summary, .resume-preview > summary { padding: 14px 0; font-weight: 650; cursor: pointer; }
+.application-material pre, #resumeExtractedText { white-space: pre-wrap; overflow-wrap: anywhere; font: inherit; font-size: .9375rem; line-height: 1.8; max-height: 450px; overflow: auto; background: #f0f3e9; padding: 12px; }
+.application-material select { width: 100%; margin-bottom: 12px; }
+.application-insights { font-size: .9375rem; line-height: 1.8; overflow-wrap: anywhere; }
+.application-insights p { margin: 6px 0; }
+.resume-preview { border-top: 1px solid var(--line); }
+#resumePdfPreview { display: grid; gap: 16px; min-width: 0; }
+#resumePdfPreview canvas { width: 100%; height: auto; border: 1px solid var(--line); background: white; }
 .review-issues, .record-list, .condition-summary { white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.85; font-size: .9375rem; }
 .review-issues { color: #79532f; }
 .record-list { max-height: 440px; overflow: auto; }

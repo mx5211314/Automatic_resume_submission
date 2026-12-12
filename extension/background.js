@@ -1,5 +1,5 @@
 'use strict';
-importScripts('platforms.js', 'workflow.js', 'workflow-background.js', 'model-background.js');
+importScripts('platforms.js', 'workflow.js', 'resume-data.js', 'workflow-background.js', 'model-background.js');
 
 var recentSearches = [];
 var saveQueue = [];

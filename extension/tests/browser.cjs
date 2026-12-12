@@ -5,6 +5,7 @@ const fs = require('node:fs/promises');
 const os = require('node:os');
 const path = require('node:path');
 const { createRequire } = require('node:module');
+const flow = require('../workflow.js');
 
 // 优先使用已安装的 Playwright，也支持显式传入本机运行库目录。
 let playwright;
@@ -389,8 +390,9 @@ async function chosen(page, id) { return page.locator('#' + id + ' input[type=ch
     await applyPage.waitForTimeout(200);
     const state = await send({ type: 'GET_DELIVERY_STATE', url: applyPage.url() }); assert.equal(state.canApply, true);
     const unbound = await send({ type: 'DELIVERY_ACTION', url: applyPage.url(), action: 'apply', confirmed: true }); assert.equal(unbound.ok, false);
-    const binding = { jobKey: 'zhaopin:apply-fixture', title: '测试工程师', company: '测试公司', variantId: 'test-v1', resumeId: 'qa', resumeHash: 'content-v1', jdHash: 'jd-v1', filename: '测试公司_测试工程师_v1.docx' };
-    const base = { type: 'DELIVERY_ACTION', url: applyPage.url(), confirmed: true, binding, bindingConfirmed: true };
+    const material = { job: { title: '测试工程师', company: '测试公司', url: applyPage.url() }, resume: '测试工程师简历正文', greeting: '您好，希望了解测试岗位', jd: '测试岗位要求', original: '原始测试简历' };
+    const binding = flow.binding(material.job, { id: 'test-v1', resumeId: 'qa', ...material }, '测试公司_测试工程师_v1.docx');
+    const base = { type: 'DELIVERY_ACTION', url: applyPage.url(), confirmed: true, binding, bindingConfirmed: true, material };
     const wrong = await send({ ...base, action: 'apply' }); assert.equal(wrong.ok, false); assert.match(wrong.error, /旧简历/);
     const upload = await send({ ...base, action: 'upload-resume', file: { name: binding.filename, type: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document', base64: Buffer.from('fixture-file').toString('base64') } }); assert.equal(upload.state, 'resume-selected');
     const applied = await send({ ...base, action: 'apply' }); assert.equal(applied.state, 'applied');
@@ -462,8 +464,9 @@ async function chosen(page, id) { return page.locator('#' + id + ' input[type=ch
     const page = await context.newPage(), url = 'https://www.zhipin.com/job_detail/message-fixture.html';
     await page.route('https://www.zhipin.com/**', route => route.fulfill({ contentType: 'text/html', body: '<meta charset="utf-8"><h1>测试岗位</h1><textarea class="chat-input"></textarea><button id="greet" onclick="add(document.querySelector(\'textarea\').value)">发送</button><input type="file" accept="image/png" onchange="add(this.files[0].name)"><input type="file" accept=".docx" onchange="document.querySelector(\'[data-resume-selected]\').textContent=this.files[0].name"><div data-resume-selected>旧附件.docx</div><button id="resume" onclick="add(document.querySelector(\'[data-resume-selected]\').textContent)">发送附件简历</button><script>function add(value){var node=document.createElement(\'p\');node.setAttribute(\'data-message-outgoing\',\'\');node.textContent=value;document.body.append(node)}</script>' }));
     await page.goto(url);
-    const binding = { jobKey: 'boss:message-fixture', title: '测试工程师', company: '沟通测试公司', variantId: 'v1', resumeId: 'qa', resumeHash: 'hash-v1', jdHash: 'jd-v1', filename: '沟通测试公司_测试工程师_简历_v1.docx' };
-    const base = { type: 'DELIVERY_ACTION', url, confirmed: true, binding, bindingConfirmed: true };
+    const material = { job: { title: '测试工程师', company: '沟通测试公司', location: '杭州', url }, resume: '接口测试与项目经历简历', greeting: '您好，我有接口测试项目经历，希望了解贵司岗位。', jd: '测试岗位完整 JD', original: '原始简历' };
+    const binding = flow.binding(material.job, { id: 'v1', resumeId: 'qa', ...material }, '沟通测试公司_测试工程师_简历_v1.docx');
+    const base = { type: 'DELIVERY_ACTION', url, confirmed: true, binding, bindingConfirmed: true, material };
     const greeting = await send({ ...base, action: 'send-greeting', greeting: '您好，我有接口测试项目经历，希望了解贵司岗位。' }); assert.equal(greeting.state, 'greeting-sent');
     const image = await send({ ...base, action: 'send-image', file: { name: '本岗位简历.png', type: 'image/png', base64: Buffer.from('fixture').toString('base64') } }); assert.equal(image.state, 'image-sent');
     const wrong = await send({ ...base, action: 'send-resume' }); assert.equal(wrong.ok, false);
@@ -546,8 +549,9 @@ async function chosen(page, id) { return page.locator('#' + id + ' input[type=ch
     const chat=pagesByTabId.get(task.id);
     await chat.route(chatUrl,route=>route.fulfill({contentType:'text/html',body:'<meta charset="utf-8"><div data-conversation-job-key="boss:auto-conversation"><textarea class="chat-input"></textarea><button onclick="const t=document.querySelector(\'textarea\');const m=document.createElement(\'div\');m.setAttribute(\'data-message-outgoing\',\'\');m.textContent=t.value;document.body.append(m);t.value=\'\'">发送</button><input type="file" accept=".docx" onchange="document.querySelector(\'[data-resume-selected]\').textContent=this.files[0].name"><div data-resume-selected>旧简历.docx</div><button onclick="const m=document.createElement(\'div\');m.setAttribute(\'data-message-outgoing\',\'\');m.textContent=document.querySelector(\'[data-resume-selected]\').textContent;document.body.append(m)">发送简历</button></div>'}));
     await chat.goto(task.url);const ready=await pending;assert.equal(ready.canGreet,true);assert.equal(ready.canUploadResume,true);
-    const binding={jobKey:'boss:auto-conversation',variantId:'auto-chat',resumeHash:'resume-hash',jdHash:'jd-hash',filename:'岗位定制附件.docx'};
-    const base={type:'DELIVERY_ACTION',url,confirmed:true,binding,bindingConfirmed:true};
+    const material={job:{url,title:'软件测试工程师',company:'沟通测试公司'},resume:'接口测试项目简历正文',greeting:'您好，希望了解测试岗位。',jd:'软件测试岗位完整要求',original:'原始简历'};
+    const binding=flow.binding(material.job,{id:'auto-chat',resumeId:'qa',...material},'岗位定制附件.docx');
+    const base={type:'DELIVERY_ACTION',url,confirmed:true,binding,bindingConfirmed:true,material};
     assert.equal((await send({...base,action:'send-greeting',greeting:'您好，希望了解测试岗位。'})).state,'greeting-sent');
     assert.equal((await send({...base,action:'upload-resume',file:{name:binding.filename,type:'application/vnd.openxmlformats-officedocument.wordprocessingml.document',base64:Buffer.from('fixture-docx').toString('base64')}})).state,'resume-selected');
     await chat.evaluate(()=>history.replaceState(null,'','?bossId=other&jobId=other-job'));
@@ -973,7 +977,7 @@ async function chosen(page, id) { return page.locator('#' + id + ' input[type=ch
   });
 
   async function workflowFixture(extra, fn) {
-    const defaults = { jobs: [], applicationQueue: [], queueArchive: [], queuePaused: true, queuePauseReason: null, deliveryRecords: {}, autopilotRun: null, workflowSettings: {}, profile: {}, resumeLibrary: [], activeResumeId: '', platformSearchSettings: { boss: {}, zhaopin: {} }, selectedPlatform: 'boss', tailoredDrafts: {}, modelSettings: {}, workflowActivity: null };
+    const defaults = { jobs: [], applicationQueue: [], queueArchive: [], queuePaused: true, queuePauseReason: null, deliveryRecords: {}, deliverySnapshots: {}, applicationProgress: {}, resumeLayoutSettings: {}, autopilotRun: null, workflowSettings: {}, profile: {}, resumeLibrary: [], activeResumeId: '', platformSearchSettings: { boss: {}, zhaopin: {} }, selectedPlatform: 'boss', tailoredDrafts: {}, modelSettings: {}, workflowActivity: null };
     const before = await panel.evaluate(defaults => new Promise(resolve => chrome.storage.local.get(defaults, resolve)), defaults);
     const source = { id: 'workflow-boundary-source', name: '', label: 'Go 原稿', resume: 'Go 开发\n使用 Go、Gin、GORM、gRPC 和 Kafka 开发业务服务。', titles: '', cities: '', threshold: 20 };
     const job = { id: 'workflow-boundary-job', title: 'Go 开发工程师', company: '本地验证公司', location: '上海', platform: 'BOSS直聘', url: 'https://www.zhipin.com/job_detail/workflow-boundary-job.html', descriptionKind: 'detail', description: '负责 Go 服务开发，使用 Gin、GORM、gRPC 和 Kafka 实现业务接口，参与服务设计、问题定位、接口联调、业务功能开发和现有服务维护，整理接口文档并保证业务稳定运行。' };
@@ -1074,6 +1078,90 @@ async function chosen(page, id) { return page.locator('#' + id + ' input[type=ch
       const full = await send({ type: 'QUEUE_ADD', jobs: [job] });
       assert.equal(full.added, 0); assert.equal(full.capacitySkipped, 1); assert.match(full.note, /已满/);
       assert.equal(full.items.length, 300); assert.equal(full.archiveCount, 1000);
+    });
+  });
+
+  await check('完整档案在定制稿删除后仍可查看与导出，求职进展不修改回执', async () => {
+    const material = { job: { title: '测试岗位', company: '沟通测试公司', location: '杭州', url: 'https://www.zhipin.com/job_detail/archive-material.html' }, resume: '接口测试与项目经历简历', greeting: '您好，希望了解测试岗位', jd: '测试岗位完整要求', original: '接口测试原始简历' };
+    const binding = flow.binding(material.job, { id: 'snapshot-v1', resumeId: 'qa', ...material }, '测试简历.docx');
+    const snapshot = require('../resume-data.js').material(binding, material);
+    await workflowFixture({ deliverySnapshots: { [snapshot.id]: snapshot }, deliveryRecords: { [binding.jobKey]: { jobKey: binding.jobKey, company: material.job.company, title: material.job.title, state: 'resume-sent', events: [{ id: 'snapshot-send', action: 'send-resume', state: 'resume-sent', at: Date.now(), binding, snapshotId: snapshot.id }] } } }, async () => {
+    await panel.waitForFunction(() => document.querySelectorAll('.application-card').length > 0);
+    await panel.locator('#applicationSearch').fill('沟通测试公司');
+    const card = panel.locator('.application-card').first();
+    await card.locator('details.application-material').evaluate(node => { node.open = true; });
+    await panel.evaluate(() => new Promise(resolve => chrome.storage.local.set({ tailoredDrafts: {} }, resolve)));
+    assert.ok((await card.innerText()).includes('接口测试与项目经历简历'));
+    const before = await send({ type: 'GET_DELIVERY_RECORDS' });
+    await card.locator('select[aria-label="此岗位求职进展"]').selectOption('interviewing');
+    await card.locator('textarea').fill('周三技术面，准备项目');
+    await card.getByRole('button', { name: '保存进展', exact: true }).click();
+    await panel.waitForFunction(() => document.querySelector('#applicationTotals').textContent.includes('面试中 1'));
+    const after = await send({ type: 'GET_DELIVERY_RECORDS' }); assert.deepEqual(after.records, before.records);
+    const download = panel.waitForEvent('download'); await panel.locator('#exportApplications').click(); const file = await download;
+    assert.ok(file.suggestedFilename().endsWith('.csv'));
+    const text = await fs.readFile(await file.path(), 'utf8'); assert.ok(text.includes('周三技术面'));
+    await panel.locator('#applicationSearch').fill('');
+    });
+  });
+
+  await check('核心覆盖优先于加分覆盖，列表排序与队列领取一致', async () => {
+    const core = ['Java', 'Spring Boot', 'MyBatis', 'MySQL', 'Redis', 'Docker', 'Linux', 'Nginx', 'Shell', 'Jenkins', 'SQL'];
+    const source = { id: 'rank-source', label: '排序验证原稿', resume: core.slice(0, 10).join(' '), titles: '', cities: '', threshold: 20 };
+    const base = { title: 'Java 后端开发', location: '上海', platform: 'BOSS直聘', descriptionKind: 'detail' };
+    const higher = { ...base, id: 'rank-higher', company: '核心覆盖较高公司', url: 'https://www.zhipin.com/job_detail/rank-higher.html', description: '必须掌握 ' + core.join('、') + '。加分项：Kafka、Kubernetes。' };
+    const lower = { ...base, id: 'rank-lower', company: '加分覆盖较高公司', url: 'https://www.zhipin.com/job_detail/rank-lower.html', description: '必须掌握 ' + core.slice(0, 9).concat('Python').join('、') + '。加分项：Jenkins。' };
+    await workflowFixture({ profile: source, resumeLibrary: [source], activeResumeId: source.id, jobs: [lower, higher], platformSearchSettings: { boss: { keyword: 'Java 后端开发', city: '', filters: {} }, zhaopin: {} }, workflowSettings: { autoQueue: false, mode: 'prepare', dailyLimit: 20, boss: { titles: 'Java 后端开发' } } }, async () => {
+      await panel.locator('#sortBy').selectOption('match');
+      await panel.waitForFunction(() => document.querySelector('#jobs .job')?.dataset.id === 'rank-higher');
+      const evaluation = await panel.evaluate(() => cachedJobs.map(job => getMatches(job, document.querySelector('#resume').value).score));
+      assert.deepEqual(evaluation, [90, 91]);
+      assert.equal((await send({ type: 'QUEUE_ADD', jobs: [lower, higher], resumeId: source.id, resumeHash: flow.hash(source.resume) })).added, 2);
+      assert.equal((await send({ type: 'QUEUE_CONTROL', paused: false, mode: 'prepare' })).ok, true);
+      const claimed = await send({ type: 'QUEUE_CLAIM', owner: 'rank-browser', platform: 'boss', resumeId: source.id, resumeHash: flow.hash(source.resume), mode: 'prepare' });
+      assert.equal(claimed.item.jobKey, 'boss:rank-higher');
+    });
+  });
+
+  await check('备份导入展示合并预览，兼容旧格式且重复导入不增记录，导入后暂停', async () => {
+    await workflowFixture({}, async () => {
+      await panel.locator('.queue-archive').evaluate(node => { node.open = true; });
+      const exported = await send({ type: 'QUEUE_EXPORT' }), previous = exported.backup;
+      previous.data.deliveryRecords = { 'boss:legacy-applied': { state: 'applied', events: [], updatedAt: 10 } };
+      const payload = Buffer.from(JSON.stringify({ ...previous, format: 'resume-buddy-backup-v1' }));
+      await panel.locator('#importBackup').setInputFiles({ name: 'backup.json', mimeType: 'application/json', buffer: payload });
+      await panel.waitForFunction(() => document.querySelector('#confirmBackupImport').hidden === false);
+      assert.match(await panel.locator('#backupImportStatus').innerText(), /合并后/);
+      await panel.locator('#confirmBackupImport').click();
+      await panel.waitForFunction(() => document.querySelector('#reloadAfterImport').hidden === false);
+      const state = await send({ type: 'QUEUE_GET' }); assert.equal(state.paused, true);
+      assert.equal(await panel.locator('#runQueue').isDisabled(), true);
+      const firstRecords = (await send({ type: 'GET_DELIVERY_RECORDS' })).records;
+      const repeated = await send({ type: 'QUEUE_IMPORT', confirmed: true, backup: previous }); assert.equal(repeated.ok, true); assert.equal(repeated.summary.resumes, 1);
+      assert.deepEqual((await send({ type: 'GET_DELIVERY_RECORDS' })).records, firstRecords);
+      const malformed = await send({ type: 'QUEUE_IMPORT', confirmed: true, backup: 'bad json' }); assert.equal(malformed.ok, false);
+      await Promise.all([panel.waitForNavigation({ waitUntil: 'load' }), panel.locator('#reloadAfterImport').click()]); await panel.evaluate(() => JobWorkspace.ready);
+      assert.equal((await send({ type: 'QUEUE_GET' })).paused, true);
+      assert.equal(await panel.locator('#resume').inputValue(), previous.data.resumeLibrary[0].resume);
+    });
+  });
+
+  await check('简历排版预览读取实际 PDF，保留中文和联系方式，紧凑模式可导出', async () => {
+    await workflowFixture({}, async ({ source }) => {
+      await panel.locator('.job').first().click();
+      const content = '张三 · Go 开发工程师\n13812345678 test@example.com\n教育背景\n示例大学 软件工程 本科\n项目经历\n使用 Go、Gin、GORM、gRPC 和 Kafka 开发业务服务，参与接口联调和系统维护。\n专业技能\nGo、Gin、GORM、gRPC、Kafka';
+      await panel.locator('#draft').evaluate((node, text) => { node.classList.remove('empty'); node.innerText = text; node.dispatchEvent(new Event('input', { bubbles: true })); }, content);
+      await panel.locator('.resume-preview').evaluate(node => { node.open = true; });
+      await panel.locator('#previewResumePdf').click();
+      await panel.waitForFunction(() => document.querySelector('#resumePreviewStatus').textContent.includes('共 1 页'), null, { timeout: 30000 });
+      assert.equal(await panel.locator('#resumePdfPreview canvas').count(), 1);
+      const extracted = await panel.locator('#resumeExtractedText').textContent(); assert.ok(extracted.includes('张三')); assert.ok(extracted.includes('13812345678'), JSON.stringify(extracted)); assert.ok(extracted.indexOf('教育背景') < extracted.indexOf('项目经历'));
+      await panel.locator('#resumePageMode').selectOption('compact');
+      const encoded = await panel.evaluate(text => ResumeExport.pdf(text, getResumeLayoutOptions()), content);
+      await fs.writeFile(path.join(resultsDir, 'resume-layout-v2.pdf'), Buffer.from(encoded, 'base64'));
+      const exported = await panel.evaluate(text => ResumeExport.docx(text, getResumeLayoutOptions()), content);
+      await fs.writeFile(path.join(resultsDir, 'resume-layout-v2.docx'), Buffer.from(exported, 'base64'));
+      assert.ok(source.resume);
     });
   });
 

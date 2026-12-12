@@ -86,7 +86,7 @@ function renderJobs(jobs) {
     var aScore = aMatches.score == null ? -1 : aMatches.score;
     var bScore = bMatches.score == null ? -1 : bMatches.score;
     var aBonus = aMatches.conditions ? aMatches.conditions.preferred.length : 0, bBonus = bMatches.conditions ? bMatches.conditions.preferred.length : 0;
-    return bPreferred - aPreferred || bBonus - aBonus || bScore - aScore || (b.capturedAt || 0) - (a.capturedAt || 0);
+    return bPreferred - aPreferred || ((bMatches.conditions && bMatches.conditions.priorityScore || 0) - (aMatches.conditions && aMatches.conditions.priorityScore || 0)) || bScore - aScore || bBonus - aBonus || (b.capturedAt || 0) - (a.capturedAt || 0);
   });
   if (selectedId && !displayJobs.some(function (job) { return job.id === selectedId; })) resetDraftSelection();
   if (!displayJobs.length) {

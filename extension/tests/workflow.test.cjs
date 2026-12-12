@@ -7,6 +7,7 @@ const vm = require('node:vm');
 const flow = require('../workflow.js');
 const platforms = require('../platforms.js');
 const exporter = require('../resume-export.js');
+const resumeData = require('../resume-data.js');
 const job = n => ({ id: 'job-' + n, title: '测试工程师', company: '示例科技公司', location: '上海', salary: '15-25K', description: '负责接口测试和测试用例，使用 Postman', url: 'https://jobs.zhaopin.com/jobdetail/' + n });
 function harness(state = {}, respond, clock = Date) {
   const listeners = [], messages = [];
@@ -15,11 +16,11 @@ function harness(state = {}, respond, clock = Date) {
     runtime: { getURL(value) { return 'chrome-extension://fixture/' + value; }, onMessage: { addListener(fn) { listeners.push(fn); } } },
     tabs: { query(filter, cb) { cb([{ id: 1, url: job('a').url }, { id: 2, url: job('b').url }]); }, create(value, cb) { messages.push({ create: value }); cb({ id: 9, url: value.url }); }, sendMessage(id, message, cb) { messages.push(message); queueMicrotask(() => respond ? respond(message, cb) : cb({ ok: true, state: 'applied', note: '测试成功' })); } }
   };
-  vm.runInNewContext(fs.readFileSync(path.join(__dirname, '../workflow-background.js'), 'utf8'), { chrome, JobWorkflow: flow, RecruitmentPlatforms: platforms, URL, Date: clock, Promise, Object, String, Number, Math, Error, setTimeout, clearTimeout });
-  return { state, messages, call(message, sender = {}) { return new Promise(resolve => listeners[0](message, sender, resolve)); } };
+  vm.runInNewContext(fs.readFileSync(path.join(__dirname, '../workflow-background.js'), 'utf8'), { chrome, JobWorkflow: flow, ResumeData: resumeData, RecruitmentPlatforms: platforms, URL, Date: clock, Promise, Object, String, Number, Math, Error, setTimeout, clearTimeout });
+  return { state, messages, call(message, sender = {}) { if (message.material) { message = structuredClone(message); if (message.action === 'send-text-resume') message.material.resume = message.textResume; if (message.action === 'send-greeting') { if (message.greeting == null) message.greeting = message.material.greeting; message.material.greeting = message.greeting; } message.binding = { ...message.binding, resumeHash: flow.hash(message.material.resume), greetingHash: flow.hash(message.material.greeting) }; } return new Promise(resolve => listeners[0](message, sender, resolve)); } };
 }
 const binding = n => flow.binding(job(n), { id: 'v1', resumeId: 'qa', resume: '测试工程师简历', greeting: '您好', jd: '岗位详情' }, '定制-v1.docx');
-const apply = n => ({ type: 'DELIVERY_ACTION', url: job(n).url, confirmed: true, action: 'apply', bindingConfirmed: true, binding: binding(n) });
+const apply = n => ({ type: 'DELIVERY_ACTION', url: job(n).url, confirmed: true, action: 'apply', bindingConfirmed: true, binding: binding(n), material: { job: job(n), resume: '测试工程师简历', greeting: '您好', jd: '岗位详情', original: '原始简历' } });
 test('同平台岗位去掉追踪参数和详情子域差异，不合并跨平台或不同 jid', () => {
   assert.equal(flow.jobKey('https://jobs.zhaopin.com/jobdetail/abc?source=1'), flow.jobKey('https://www.zhaopin.com/jobdetail/abc'));
   assert.notEqual(flow.jobKey(job('a')), flow.jobKey('https://www.zhipin.com/job_detail/a.html'));
@@ -379,7 +380,7 @@ test('归档数量或体积满载时明确返回未加入数，不删除历史�
 test('备份包含原稿、定制稿、回执与暂停原因，清理归档需明确确认且不清空回执', async () => {
   const record = { state: 'applied', events: [] }, h = harness({ applicationQueue: [queueItem('a')], queueArchive: [queueItem('old', 'skipped')], queuePaused: true, queuePauseReason: { id: 'paused-1', kind: 'verification', note: '验证中' }, deliveryRecords: { 'zhaopin:b': record }, tailoredDrafts: { draft: { resume: '定制稿' } }, profile: { resume: '真实原稿' }, resumeLibrary: [{ id: 'source', resume: '真实原稿' }], modelSettings: { endpoint: 'https://model.fixture.test', key: '不可导出' }, resumeModelKey: '不可导出' });
   const exported = await h.call({ type: 'QUEUE_EXPORT' });
-  assert.equal(exported.backup.format, 'resume-buddy-backup-v1'); assert.equal(exported.backup.data.profile.resume, '真实原稿');
+  assert.equal(exported.backup.format, 'resume-buddy-backup-v2'); assert.equal(exported.backup.data.profile.resume, '真实原稿');
   assert.equal(exported.backup.data.tailoredDrafts.draft.resume, '定制稿'); assert.equal(exported.backup.data.queuePauseReason.id, 'paused-1');
   assert.equal(JSON.stringify(exported.backup).includes('不可导出'), false);
   assert.equal((await h.call({ type: 'QUEUE_CLEAR_ARCHIVE' })).ok, false); assert.equal(h.state.queueArchive.length, 1);
